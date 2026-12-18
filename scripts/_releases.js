@@ -125,7 +125,10 @@ function appliedCommits(branch, previous, release, picked = new Set(), cwd) {
  *             partial?: { tag: string, applied: number, total: number } } | undefined}
  */
 function detectBaseline({ branch, tags, until, cwd }) {
-  const historyBase = [...tags].reverse().find(tag => isAncestor(tag, branch, cwd));
+  // projects forked from develop contain the release state (tag^2) but not the release merge on master
+  const historyBase = [...tags]
+    .reverse()
+    .find(tag => isAncestor(tag, branch, cwd) || isAncestor(releaseTip(tag, cwd), branch, cwd));
   if (!historyBase) {
     return undefined;
   }

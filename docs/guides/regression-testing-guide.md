@@ -270,8 +270,8 @@ At the start of every run in production mode the console shows:
 
 ## Phase 1 – Migration
 
-Run the migration with the regular toolkit workflow (see [README](../../README.md) and
-[QUICK-START](../../QUICK-START.md)). The regression testing does not change the migration itself.
+Run the migration with the regular toolkit workflow (see [README](../../README.md)).
+The regression testing does not change the migration itself.
 
 ---
 

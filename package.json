@@ -4,7 +4,7 @@
   "description": "Cross-platform toolkit for migrating Intershop PWA customizations between versions",
   "private": true,
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "setup": "node setup.js",
@@ -19,7 +19,8 @@
     "regression:inventory": "node scripts/regression-inventory.js",
     "regression:capture": "node scripts/regression-capture.js",
     "regression:compare": "node scripts/regression-compare.js",
-    "regression:findings": "node scripts/regression-findings.js"
+    "regression:findings": "node scripts/regression-findings.js",
+    "test": "node --test \"test/*.test.js\""
   },
   "dependencies": {
     "chalk": "^4.1.2",

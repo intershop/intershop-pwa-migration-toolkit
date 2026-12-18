@@ -71,7 +71,8 @@ function releaseCommits(previous, step, cwd) {
   const range = `${previous}..${tip}`;
   return {
     tip,
-    commits: gitLines(['rev-list', '--reverse', '--no-merges', range], { cwd }),
+    // parents before children, whatever the commit dates say
+    commits: gitLines(['rev-list', '--reverse', '--topo-order', '--no-merges', range], { cwd }),
     merges: gitLines(['rev-list', '--reverse', '--merges', range], { cwd }),
   };
 }

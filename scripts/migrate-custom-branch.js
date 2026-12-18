@@ -413,7 +413,8 @@ function finish(state) {
   console.log(`  1. Review the migration commits: git log --oneline ${state.sourceBranch}..${state.migrationBranch}`);
   console.log(`  2. Apply the manual steps of the migration notes for each release: ${MIGRATION_NOTES}`);
   console.log('  3. Format, lint, compile, build and test the project: npm run check');
-  console.log('  4. Compare the storefront with the previous version: npm run regression:compare');
+  console.log('  4. Repeat the regression tests in the toolkit and compare them with the baseline:');
+  console.log('     npm run regression:capture -- --label after, then npm run regression:compare');
 }
 
 function runSteps(state, resumed = false) {

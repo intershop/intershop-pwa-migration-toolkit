@@ -10,7 +10,8 @@
  *   3. For each release up to the target: cherry-pick its commits, run its migration schematics.
  *   4. Install the dependencies and list deviations that need a review.
  *
- * Conflicts stop the migration. Resolve them, finish the cherry-pick, and run the script with --continue.
+ * Conflicts stop the migration. Resolve them, mark them as resolved with git add, and run the script with --continue.
+ * Conflicts in package-lock.json and in translation files without overlapping keys are resolved automatically.
  */
 
 const fs = require('fs');
@@ -158,17 +159,67 @@ function printConflictHelp(conflicts, step) {
   console.log(chalk.yellow('During a cherry-pick, "ours" is the migration branch with your customizations,'));
   console.log(chalk.yellow('"theirs" is the Intershop PWA commit. Keep both the Intershop change and your customization.'));
   console.log();
-  log.info('After resolving the files:');
+  log.info('After resolving the files, mark them as resolved and continue the migration:');
   console.log('  git add <files>');
-  console.log('  git cherry-pick --continue   (repeat for further conflicts)');
-  console.log('  git cherry-pick --skip       (only if the commit is not needed in your project)');
+  console.log(`  node "${__filename}" --continue`);
+  log.info('If the commit is not needed in your project, skip it instead of resolving the files:');
+  console.log('  git cherry-pick --skip');
+  console.log(`  node "${__filename}" --continue`);
   if (conflicts.some(file => TRANSLATION_FILE.test(file))) {
     log.info('Keys changed on both sides block the translation files; list them with:');
     console.log(`  node "${path.join(__dirname, 'merge-i18n-files.js')}"`);
   }
-  log.info('When the cherry-pick is complete, continue the migration:');
-  console.log(`  node "${__filename}" --continue`);
   log.info(`See "Resolving Conflicts" in ${HOW_TO}`);
+}
+
+/** Resolves lock file and translation conflicts; @returns {string[]} the remaining conflicts */
+function resolveConflictsAutomatically() {
+  const remaining = [];
+  for (const file of unmergedFiles()) {
+    if (path.basename(file) === 'package-lock.json') {
+      // the how-to resolves the lock file to the Intershop version and regenerates it with npm install
+      git(['checkout', '--theirs', '--', file]);
+      git(['add', '--', file]);
+      log.info(`Resolved ${file} to the Intershop PWA version; npm install regenerates it later.`);
+    } else if (
+      TRANSLATION_FILE.test(file) &&
+      mergeConflictedTranslationFile(file, { onlyWithoutConflicts: true })?.written
+    ) {
+      git(['add', '--', file]);
+      log.info(`Merged the translation keys of ${file}.`);
+    } else {
+      remaining.push(file);
+    }
+  }
+  return remaining;
+}
+
+/**
+ * Continues the cherry-pick sequence until it is complete.
+ * Exits with CONFLICT_EXIT_CODE on conflicts that need a manual resolution.
+ */
+function completeCherryPick(state, step, result) {
+  const stop = failure => {
+    saveState(state);
+    fail(`git cherry-pick failed:\n${failure.stderr || failure.stdout}`, `Fix the problem, then run: node "${__filename}" --continue`);
+  };
+  if (result && !result.ok && !isCherryPickInProgress()) {
+    stop(result);
+  }
+  while (isCherryPickInProgress()) {
+    const conflicts = resolveConflictsAutomatically();
+    if (conflicts.length) {
+      saveState(state);
+      printConflictHelp(conflicts, step);
+      process.exit(CONFLICT_EXIT_CODE);
+    }
+    // a commit whose resolution leaves no change cannot be committed and is skipped
+    const nothingStaged = gitSucceeds(['diff', '--cached', '--quiet']);
+    const next = runGit(['cherry-pick', nothingStaged ? '--skip' : '--continue'], { env: NO_EDITOR });
+    if (!next.ok && !unmergedFiles().length) {
+      stop(next);
+    }
+  }
 }
 
 /**
@@ -205,45 +256,11 @@ function pickRelease(state, previous, step, resumed) {
   }
 
   log.info(`Cherry-picking ${missing.length} commits of ${step}...`);
-  let result = runGit(['cherry-pick', '-x', '--empty=drop', '--stdin'], {
+  const result = runGit(['cherry-pick', '-x', '--empty=drop', '--stdin'], {
     input: `${missing.join('\n')}\n`,
     env: NO_EDITOR,
   });
-  while (!result.ok) {
-    const conflicts = unmergedFiles();
-    const lockFiles = conflicts.filter(file => path.basename(file) === 'package-lock.json');
-    for (const file of lockFiles) {
-      // the how-to resolves the lock file to the Intershop version and regenerates it with npm install
-      git(['checkout', '--theirs', '--', file]);
-      git(['add', '--', file]);
-      log.info(`Resolved ${file} to the Intershop PWA version; npm install regenerates it later.`);
-    }
-    const resolved = [...lockFiles];
-    for (const file of conflicts.filter(file => TRANSLATION_FILE.test(file))) {
-      if (mergeConflictedTranslationFile(file, { onlyWithoutConflicts: true })?.written) {
-        git(['add', '--', file]);
-        resolved.push(file);
-        log.info(`Merged the translation keys of ${file}.`);
-      }
-    }
-
-    if (conflicts.length > resolved.length) {
-      saveState(state);
-      printConflictHelp(
-        conflicts.filter(file => !resolved.includes(file)),
-        step
-      );
-      process.exit(CONFLICT_EXIT_CODE);
-    }
-    if (!conflicts.length && !isCherryPickInProgress()) {
-      saveState(state);
-      fail(`git cherry-pick failed:\n${result.stderr || result.stdout}`, `Fix the problem, then run: node "${__filename}" --continue`);
-    }
-
-    // a commit whose resolution leaves no change cannot be committed and is skipped
-    const nothingStaged = gitSucceeds(['diff', '--cached', '--quiet']);
-    result = runGit(['cherry-pick', nothingStaged ? '--skip' : '--continue'], { env: NO_EDITOR });
-  }
+  completeCherryPick(state, step, result);
   log.success(`Integrated the commits of ${step}.`);
 }
 
@@ -518,14 +535,11 @@ function resume() {
   if (!state) {
     fail('No migration to continue.');
   }
-  if (isCherryPickInProgress()) {
-    fail(
-      'The cherry-pick is not finished yet.',
-      'Resolve the conflicts, then run: git cherry-pick --continue (or --skip).'
-    );
-  }
   if (git(['branch', '--show-current']) !== state.migrationBranch) {
     fail(`Switch to the migration branch first: git switch ${state.migrationBranch}`);
+  }
+  if (isCherryPickInProgress()) {
+    completeCherryPick(state, state.steps[state.index]);
   }
   if (hasChanges()) {
     fail('The working tree contains changes. Commit or stash them first.');

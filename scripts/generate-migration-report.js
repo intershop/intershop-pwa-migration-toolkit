@@ -7,18 +7,29 @@
  * build/test/lint status, regression findings, and recommendations.
  *
  * Usage:
- *   node scripts/generate-migration-report.js [migration-branch-name]
- *   node scripts/generate-migration-report.js migration/4.0-to-9.1
+ *   node scripts/generate-migration-report.js [--migration-branch <branch>] [--source-branch <branch>]
  */
 
 const fs = require('fs');
 const path = require('path');
+const yargs = require('yargs/yargs');
+const { hideBin } = require('yargs/helpers');
 const { projectDir } = require('./_project-dir');
-const { log, exec, execFileSilent, execSilent, findFiles, chalk } = require('./_utils');
+const { log, findFiles, chalk } = require('./_utils');
+const { git, gitLines, runGit, runNpm, resolveCommit } = require('./_git');
+const releases = require('./_releases');
+
+const argv = yargs(hideBin(process.argv))
+  .option('migration-branch', { type: 'string', describe: 'Migrated branch (default: current branch)' })
+  .option('source-branch', { type: 'string', describe: 'Branch the migration started from, to count the new commits' })
+  .option('project-dir', { type: 'string', describe: 'Path to the PWA project (default: cwd)' })
+  .strict()
+  .help()
+  .parse();
 
 process.chdir(projectDir);
 
-const migrationBranch = process.argv[2] || execSilent('git branch --show-current') || 'unknown';
+const migrationBranch = argv.migrationBranch || git(['branch', '--show-current']) || 'HEAD';
 const reportDate = new Date().toISOString().slice(0, 10);
 const reportFile = `migration-report-${reportDate}.md`;
 
@@ -38,30 +49,35 @@ function getPackageVersion(name) {
 
 console.log(chalk.blue('📊 Collecting migration data...\n'));
 
-const currentCommit = execSilent('git rev-parse --short HEAD') || 'unknown';
+const currentCommit = runGit(['rev-parse', '--short', 'HEAD']).stdout || 'unknown';
 const angularVersion = getPackageVersion('@angular/core');
 const pwaVersion = getPackageVersion('version');
 const nodeVersion = process.version;
-const npmVersion = execSilent('npm --version') || 'N/A';
+const npmVersion = runNpm(['--version'], { inherit: false }).stdout || 'N/A';
+
+function npmRun(args) {
+  const result = runNpm(args, { inherit: false });
+  return { success: result.ok, output: `${result.stdout}\n${result.stderr}`.trim() };
+}
 
 // Build status
 console.log(chalk.yellow('Checking build status...'));
 let buildStatus = 'Unknown', buildOutput = '';
-const buildResult = exec('npm run build 2>&1', { silent: true });
+const buildResult = npmRun(['run', 'build']);
 if (buildResult.success) { buildStatus = '✅ Success'; buildOutput = 'Build completed successfully'; }
 else { buildStatus = '❌ Failed'; buildOutput = (buildResult.output || '').split('\n').slice(-20).join('\n'); }
 
 // Test status
 console.log(chalk.yellow('Checking test status...'));
 let testStatus = 'Unknown', testOutput = '';
-const testResult = exec('npm test -- --passWithNoTests 2>&1', { silent: true });
+const testResult = npmRun(['test', '--', '--passWithNoTests']);
 if (testResult.success) { testStatus = '✅ Success'; testOutput = 'All tests passed'; }
 else { testStatus = '⚠️ Some issues'; testOutput = (testResult.output || '').split('\n').slice(-20).join('\n'); }
 
 // Lint status
 console.log(chalk.yellow('Checking lint status...'));
 let lintStatus = 'Unknown', lintErrors = 0, lintWarnings = 0;
-const lintResult = exec('npm run lint 2>&1', { silent: true });
+const lintResult = npmRun(['run', 'lint']);
 if (lintResult.success) { lintStatus = '✅ No issues'; }
 else {
   lintStatus = '⚠️ Issues found';
@@ -98,30 +114,22 @@ try {
 } catch {}
 
 // Branch info
-const branchCreated = execFileSilent('git', ['log', '--reverse', '--format=%ci', migrationBranch], projectDir).split('\n')[0];
-const lastCommit = execFileSilent('git', ['log', '-1', '--format=%ci'], projectDir);
+const branchCreated = runGit(['log', '--reverse', '--format=%ci', migrationBranch]).stdout.split('\n')[0];
+const lastCommit = runGit(['log', '-1', '--format=%ci']).stdout;
 
-// Determine base branch
-const baseBranch = execFileSilent('git', ['show-ref', '--verify', '--quiet', 'refs/heads/develop'], projectDir) === '' &&
-  execFileSilent('git', ['rev-parse', '--verify', 'develop'], projectDir) ? 'develop' :
-  (execFileSilent('git', ['rev-parse', '--verify', 'main'], projectDir) ? 'main' : '');
+// Customizations relative to the Intershop PWA release the branch is based on
+const tags = releases.listReleaseTags();
+const baseRelease = tags.length ? releases.detectBaseline({ branch: migrationBranch, tags })?.baseline : undefined;
+const sourceBranch = argv.sourceBranch && resolveCommit(argv.sourceBranch) ? argv.sourceBranch : '';
 
 let filesChanged = 'N/A', commits = 'N/A', diffStat = '';
-if (baseBranch) {
-  const statLines = execFileSilent('git', ['diff', '--stat', `${baseBranch}...${migrationBranch}`], projectDir).split('\n').filter(Boolean);
-  filesChanged = statLines.at(-1)?.match(/^\s*(\d+)/)?.[1] || 'N/A';
-  commits = String(execFileSilent('git', ['log', '--oneline', `${baseBranch}..${migrationBranch}`], projectDir).split('\n').filter(Boolean).length);
-  diffStat = statLines.slice(0, 20).join('\n') || 'Unable to determine file changes';
+if (baseRelease) {
+  const statLines = gitLines(['diff', '--stat', baseRelease, migrationBranch]);
+  filesChanged = statLines.at(-1)?.match(/^\s*(\d+)/)?.[1] || '0';
+  diffStat = statLines.slice(0, 20).join('\n') || 'No differences';
 }
-
-// i18n merge
-let i18nSection = 'Localization files were handled using standard git merge strategies.';
-if (fs.existsSync('i18n-merge-report.json')) {
-  try {
-    const report = JSON.parse(fs.readFileSync('i18n-merge-report.json', 'utf-8'));
-    const totalConflicts = (report.locales || []).reduce((sum, l) => sum + (l.conflicts?.length || 0), 0);
-    i18nSection = `**Total Conflicts:** ${totalConflicts}\n**Locales Processed:** ${report.summary?.totalLocales || 0}`;
-  } catch {}
+if (sourceBranch) {
+  commits = String(gitLines(['rev-list', `${sourceBranch}..${migrationBranch}`]).length);
 }
 
 const overall = buildStatus.includes('Success') ? '✅ Ready for review' : '⚠️ Needs attention';
@@ -193,12 +201,6 @@ ${themesList}
 
 ---
 
-## Localization Merge Results
-
-${i18nSection}
-
----
-
 ## Build & Verification Results
 
 ### Build: ${buildStatus}
@@ -222,22 +224,22 @@ ${regressionSection}
 
 ---
 
-## Files Changed
+## Customizations
 
-${baseBranch ? `**Base Branch:** \`${baseBranch}\`
-**Files Changed:** ${filesChanged}
-**Commits:** ${commits}
+${baseRelease ? `**Intershop PWA release:** \`${baseRelease}\`
+**Files differing from the release:** ${filesChanged}
+**Commits added by the migration:** ${commits}${sourceBranch ? ` (since \`${sourceBranch}\`)` : ' (use --source-branch)'}
 
-### Top Changed Files
+### Changed Files (first 20)
 \`\`\`
 ${diffStat}
-\`\`\`` : 'Unable to determine base branch for comparison.'}
+\`\`\`` : 'No Intershop PWA release tag found in the branch history.'}
 
 ---
 
 ## Next Steps
 
-${buildStatus.includes('Success') ? `1. Review changes: \`git diff ${baseBranch || 'develop'}...${migrationBranch} --stat\`
+${buildStatus.includes('Success') ? `1. Review the customizations: \`git diff ${baseRelease || '<release>'} ${migrationBranch} --stat\`
 2. Manual testing of custom features
 3. Push to remote: \`git push -u origin ${migrationBranch}\`` : `1. Fix build errors (see build output above)
 2. Re-run: \`npm run build\`

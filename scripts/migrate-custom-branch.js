@@ -33,6 +33,7 @@ const {
 } = require('./_git');
 const releases = require('./_releases');
 const pwaMigrations = require('./_pwa-migrations');
+const { TRANSLATION_FILE, mergeConflictedTranslationFile } = require('./_translations');
 
 const HOW_TO = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations-how-to.md';
 const MIGRATION_NOTES = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations.md';
@@ -110,12 +111,6 @@ function printList(items, max = 30) {
   }
 }
 
-function detectIntershopRemote() {
-  return gitLines(['remote']).find(remote =>
-    /intershop\/intershop-pwa(\.git)?\/?$/i.test(runGit(['remote', 'get-url', remote]).stdout)
-  );
-}
-
 function showVideoTutorials(from, to) {
   const fromMajor = parseInt(from, 10);
   const toMajor = parseInt(to, 10);
@@ -166,6 +161,10 @@ function printConflictHelp(conflicts, step) {
   console.log('  git add <files>');
   console.log('  git cherry-pick --continue   (repeat for further conflicts)');
   console.log('  git cherry-pick --skip       (only if the commit is not needed in your project)');
+  if (conflicts.some(file => TRANSLATION_FILE.test(file))) {
+    log.info('Keys changed on both sides block the translation files; list them with:');
+    console.log(`  node "${path.join(__dirname, 'merge-i18n-files.js')}"`);
+  }
   log.info('When the cherry-pick is complete, continue the migration:');
   console.log(`  node "${__filename}" --continue`);
   log.info(`See "Resolving Conflicts" in ${HOW_TO}`);
@@ -218,11 +217,19 @@ function pickRelease(state, previous, step, resumed) {
       git(['add', '--', file]);
       log.info(`Resolved ${file} to the Intershop PWA version; npm install regenerates it later.`);
     }
+    const resolved = [...lockFiles];
+    for (const file of conflicts.filter(file => TRANSLATION_FILE.test(file))) {
+      if (mergeConflictedTranslationFile(file, { onlyWithoutConflicts: true })?.written) {
+        git(['add', '--', file]);
+        resolved.push(file);
+        log.info(`Merged the translation keys of ${file}.`);
+      }
+    }
 
-    if (conflicts.length > lockFiles.length) {
+    if (conflicts.length > resolved.length) {
       saveState(state);
       printConflictHelp(
-        conflicts.filter(file => !lockFiles.includes(file)),
+        conflicts.filter(file => !resolved.includes(file)),
         step
       );
       process.exit(CONFLICT_EXIT_CODE);
@@ -401,18 +408,8 @@ function runSteps(state, resumed = false) {
 // ─── Entry Points ───────────────────────────────────────────────────────────
 
 function start() {
-  const remote = argv.intershopRemote || detectIntershopRemote();
-  if (remote) {
-    log.info(`Fetching the release tags from ${remote}...`);
-    if (!runGit(['fetch', '--tags', remote]).ok) {
-      log.warning(`Could not fetch from ${remote}, using the local tags.`);
-    }
-  } else {
-    log.warning('No Intershop PWA remote found, using the local tags.');
-    log.info('Add one with: git remote add intershop https://github.com/intershop/intershop-pwa.git');
-  }
-
-  const tags = releases.listReleaseTags();
+  log.info('Fetching the Intershop PWA release tags...');
+  const tags = releases.fetchReleaseTags({ remote: argv.intershopRemote, warn: log.warning });
   if (!tags.length) {
     fail('No Intershop PWA release tags found.', 'Fetch them with: git fetch <intershop-remote> --tags');
   }

@@ -20,7 +20,7 @@
  *   node scripts/regression-inventory.js [OPTIONS]
  *
  * Options:
- *   --source-tag <tag>     Upstream tag of the source version (default: version from package.json)
+ *   --source-tag <tag>     Intershop PWA release the project is based on (default: detected)
  *   --json                 Print the test plan as JSON
  *   --project-dir <dir>    Path to PWA project (default: cwd)
  *   --help                 Show this help message
@@ -28,8 +28,10 @@
 
 const fs = require('fs');
 const path = require('path');
-const { log, execSilent, findFiles, chalk } = require('./_utils');
+const { log, findFiles, chalk } = require('./_utils');
 const { projectDir } = require('./_project-dir');
+const { runGit, resolveCommit } = require('./_git');
+const releases = require('./_releases');
 const { qaPaths, readJson } = require('./_regression');
 
 // Parse arguments
@@ -46,7 +48,7 @@ for (let i = 0; i < args.length; i++) {
       console.log(`Usage: node scripts/regression-inventory.js [OPTIONS]
 
 Options:
-  --source-tag <tag>     Upstream tag of the source version (default: version from package.json)
+  --source-tag <tag>     Intershop PWA release the project is based on (default: detected)
   --json                 Print the test plan as JSON
   --project-dir <dir>    Path to PWA project (default: cwd)
 
@@ -60,7 +62,7 @@ Examples:
   }
 }
 
-const git = cmd => execSilent(`git -C "${projectDir}" ${cmd}`);
+const git = (...gitArgs) => runGit(gitArgs, { cwd: projectDir }).stdout;
 const rel = file => path.relative(projectDir, file).replace(/\\/g, '/');
 const read = file => {
   try {
@@ -73,23 +75,18 @@ const read = file => {
 // ─── Source tag ─────────────────────────────────────────────────────────────
 
 if (!sourceTag) {
-  try {
-    sourceTag = JSON.parse(read('package.json')).version;
-  } catch {
-    // handled below
+  const tags = releases.listReleaseTags(projectDir);
+  sourceTag = tags.length ? releases.detectBaseline({ branch: 'HEAD', tags, cwd: projectDir })?.baseline : '';
+  if (sourceTag) {
+    log.info(`Intershop PWA release the project is based on: ${sourceTag}`);
   }
 }
 if (!sourceTag) {
-  log.error('Could not determine the source version. Use --source-tag <tag>.');
+  log.error('Could not determine the Intershop PWA release of the project. Use --source-tag <tag>.');
+  log.info('Fetch the Intershop tags first, e.g.: git fetch <intershop-remote> --tags');
   process.exit(1);
 }
-let sourceRef = '';
-for (const candidate of [sourceTag, `v${sourceTag}`, `tags/${sourceTag}`]) {
-  if (git(`rev-parse --verify --quiet "${candidate}^{commit}"`)) {
-    sourceRef = candidate;
-    break;
-  }
-}
+const sourceRef = resolveCommit(sourceTag, projectDir) ? sourceTag : '';
 if (!sourceRef) {
   log.error(`Upstream tag '${sourceTag}' not found in the project repository.`);
   log.info('Fetch the Intershop tags first, e.g.: git fetch <intershop-remote> --tags');
@@ -98,7 +95,7 @@ if (!sourceRef) {
 
 // ─── Changed files ──────────────────────────────────────────────────────────
 
-const changes = git(`diff --name-status -M "${sourceRef}" HEAD -- src projects`)
+const changes = git('diff', '--name-status', '-M', sourceRef, 'HEAD', '--', 'src', 'projects')
   .split('\n')
   .filter(Boolean)
   .map(line => {
@@ -107,7 +104,7 @@ const changes = git(`diff --name-status -M "${sourceRef}" HEAD -- src projects`)
   })
   .filter(c => c.status !== 'D');
 
-const upstreamFiles = new Set(git(`ls-tree -r --name-only "${sourceRef}" -- src projects`).split('\n').filter(Boolean));
+const upstreamFiles = new Set(git('ls-tree', '-r', '--name-only', sourceRef, '--', 'src', 'projects').split('\n').filter(Boolean));
 
 /** Theme override: foo.component.<theme>.html next to foo.component.html */
 function overrideBase(file) {
@@ -312,7 +309,7 @@ const manual = previous.entries.filter(e => e.manual).map((e, i) => ({ ...e, id:
 const plan = {
   generatedAt: new Date().toISOString(),
   sourceTag: sourceRef,
-  head: git('rev-parse --short HEAD'),
+  head: git('rev-parse', '--short', 'HEAD'),
   entries: [...entries, ...manual],
   shell,
   globalStyles,

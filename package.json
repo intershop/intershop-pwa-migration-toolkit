@@ -15,7 +15,6 @@
     "validate:theme": "node scripts/validate-theme-completeness.js",
     "sync:theme": "node scripts/sync-custom-theme-variables.js",
     "merge:i18n": "node scripts/merge-i18n-files.js",
-    "merge:docker": "node scripts/merge-docker-compose.js",
     "regression:init": "node scripts/regression-init.js",
     "regression:inventory": "node scripts/regression-inventory.js",
     "regression:capture": "node scripts/regression-capture.js",
@@ -24,8 +23,6 @@
   },
   "dependencies": {
     "chalk": "^4.1.2",
-    "js-yaml": "^4.1.0",
-    "simple-git": "^3.27.0",
     "yargs": "^17.7.2"
   },
   "optionalDependencies": {

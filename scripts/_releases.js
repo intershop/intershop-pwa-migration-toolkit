@@ -6,7 +6,7 @@
  */
 
 const { compareVersions } = require('./_utils');
-const { git, gitLines, isAncestor, resolveCommit } = require('./_git');
+const { git, gitLines, isAncestor, resolveCommit, runGit } = require('./_git');
 
 const RELEASE_TAG = /^\d+\.\d+\.\d+$/;
 const CHERRY_PICK_TRAILER = /\(cherry picked from commit ([0-9a-f]{40})\)/g;
@@ -16,6 +16,31 @@ function listReleaseTags(cwd) {
   return gitLines(['tag', '--list'], { cwd })
     .filter(tag => RELEASE_TAG.test(tag))
     .sort(compareVersions);
+}
+
+/** @returns {string | undefined} the remote pointing to the Intershop PWA GitHub repository */
+function detectIntershopRemote(cwd) {
+  return gitLines(['remote'], { cwd }).find(remote =>
+    /intershop\/intershop-pwa(\.git)?\/?$/i.test(runGit(['remote', 'get-url', remote], { cwd }).stdout)
+  );
+}
+
+/**
+ * Fetch the release tags from the Intershop PWA remote and list them.
+ * @param {object} [params]
+ * @param {string} [params.remote] - Remote name, detected if not given
+ * @param {(message: string) => void} [params.warn]
+ * @returns {string[]} sorted release tags
+ */
+function fetchReleaseTags({ remote, warn = () => {}, cwd } = {}) {
+  const name = remote || detectIntershopRemote(cwd);
+  if (!name) {
+    warn('No Intershop PWA remote found, using the local tags. Add one with:');
+    warn('  git remote add intershop https://github.com/intershop/intershop-pwa.git');
+  } else if (!runGit(['fetch', '--tags', name], { cwd }).ok) {
+    warn(`Could not fetch the release tags from ${name}, using the local tags.`);
+  }
+  return listReleaseTags(cwd);
 }
 
 /**
@@ -142,6 +167,8 @@ function packageVersion(ref, cwd) {
 module.exports = {
   RELEASE_TAG,
   listReleaseTags,
+  detectIntershopRemote,
+  fetchReleaseTags,
   releaseSteps,
   releaseTip,
   releaseCommits,

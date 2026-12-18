@@ -1,1018 +1,544 @@
 #!/usr/bin/env node
 
 /**
- * Automated Migration Script: Customization Branch → Feature Branch
+ * Migrates a customized Intershop PWA project to a newer PWA release.
  *
- * Automates the migration of customizations from an old PWA version to a new one:
- *   1. Creating a new branch based on upstream PWA (target)
- *   2. Merging your customizations from old branch (source) into it
- *   3. Reporting conflicts for manual resolution
+ * Follows the range cherry-pick approach of the Intershop PWA migration how-to
+ * (https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations-how-to.md):
+ *   1. Determine the PWA release the project is actually based on.
+ *   2. Create a migration branch from the project branch.
+ *   3. For each release up to the target: cherry-pick its commits, run its migration schematics.
+ *   4. Install the dependencies and list deviations that need a review.
  *
- * Usage: node scripts/migrate-custom-branch.js [OPTIONS]
- *
- * Options:
- *   --source-branch <branch>    Your OLD custom branch (default: training_4.0.0)
- *   --target-branch <branch>    Upstream PWA version reference
- *   --migration-branch <branch> Your NEW custom branch name
- *   --target-tag <tag>          Use a tag instead of branch for upstream
- *   --intershop-remote <name>   Name of Intershop PWA remote (default: auto-detect)
- *   --auto-resolve              Automatically resolve simple conflicts
- *   --skip-nodejs-check         Skip Node.js version validation
- *   --dry-run                   Show what would be done without making changes
- *   --help                      Show this help message
+ * Conflicts stop the migration. Resolve them, finish the cherry-pick, and run the script with --continue.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { log, exec, execSilent, chalk, askYesNo } = require('./_utils');
+const yargs = require('yargs/yargs');
+const { hideBin } = require('yargs/helpers');
+const { projectDir } = require('./_project-dir');
+const { log, chalk, compareVersions } = require('./_utils');
+const {
+  git,
+  gitLines,
+  gitPath,
+  gitSucceeds,
+  gitVersion,
+  isCherryPickInProgress,
+  resolveCommit,
+  runGit,
+  runNpm,
+  unmergedFiles,
+} = require('./_git');
+const releases = require('./_releases');
+const pwaMigrations = require('./_pwa-migrations');
 
-// Video tutorials for specific version ranges
+const HOW_TO = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations-how-to.md';
+const MIGRATION_NOTES = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations.md';
+const STATE_FILE = 'pwa-migration-toolkit-state.json';
+// conflicts are resolved without an editor; Git for Windows runs the editor command in its own shell
+const NO_EDITOR = { GIT_EDITOR: 'true' };
+const CONFLICT_EXIT_CODE = 2;
+
 const VIDEO_TUTORIALS = [
-  { sourceMin: 7, sourceMax: 7, targetMin: 8, targetMax: 8, title: 'Migrating from PWA 7.0 to 8.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/452' },
-  { sourceMin: 8, sourceMax: 8, targetMin: 9, targetMax: 9, title: 'Migrating from PWA 8.0 to 9.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/454' },
-  { sourceMin: 9, sourceMax: 9, targetMin: 11, targetMax: 11, title: 'Migrating from PWA 9.0 to 11.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/488' },
+  { from: 7, to: 8, title: 'Migrating from PWA 7.0 to 8.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/452' },
+  { from: 8, to: 9, title: 'Migrating from PWA 8.0 to 9.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/454' },
+  { from: 9, to: 11, title: 'Migrating from PWA 9.0 to 11.0', url: 'https://public.academy.intershop.com/plus/catalog/courses/488' },
 ];
 
-function showVideoTutorials(sourceBranch, targetBranch) {
-  const srcMatch = sourceBranch.match(/(\d+)\.\d+/);
-  const tgtMatch = targetBranch.match(/(\d+)\.\d+/);
-  if (!srcMatch || !tgtMatch) return;
-  const srcMajor = parseInt(srcMatch[1]);
-  const tgtMajor = parseInt(tgtMatch[1]);
-  const matches = VIDEO_TUTORIALS.filter(t => srcMajor >= t.sourceMin && srcMajor <= t.sourceMax && tgtMajor >= t.targetMin && tgtMajor <= t.targetMax);
-  if (matches.length > 0) {
-    console.log();
-    log.info('Video Tutorial(s) available:');
-    matches.forEach(t => { console.log(`  ${t.title}`); console.log(`  ${chalk.cyan(t.url)}`); });
-    console.log();
-  }
+const argv = yargs(hideBin(process.argv))
+  .usage('Usage: $0 [options]\n\nMigrates the project branch to a newer Intershop PWA release by cherry-picking the release commits.')
+  .options({
+    'source-branch': { type: 'string', describe: 'Project branch to migrate (default: current branch)' },
+    'target-tag': { type: 'string', describe: 'Intershop PWA release to migrate to (default: newest release tag)' },
+    'migration-branch': { type: 'string', describe: 'Branch to create for the migration (default: migration/<target-tag>)' },
+    'source-base': { type: 'string', describe: 'Release the project is based on, if the detection is wrong' },
+    'intershop-remote': { type: 'string', describe: 'Git remote of the Intershop PWA (default: auto-detect)' },
+    'schematics-ref': { type: 'string', describe: 'PWA reference providing the migration schematics (default: newest release tag)' },
+    'skip-migrations': { type: 'boolean', default: false, describe: 'Do not run the migration schematics' },
+    'skip-install': { type: 'boolean', default: false, describe: 'Do not run npm install' },
+    'dry-run': { type: 'boolean', default: false, describe: 'Only show the migration plan' },
+    continue: { type: 'boolean', default: false, describe: 'Continue the migration after resolving conflicts' },
+    'project-dir': { type: 'string', describe: 'Project directory (default: PWA_PROJECT_DIR or current directory)' },
+  })
+  .example('$0 --target-tag 13.1.0', 'Migrate the current branch to PWA 13.1.0')
+  .example('$0 --dry-run', 'Show the detected baseline and the releases to integrate')
+  .example('$0 --continue', 'Continue after resolving cherry-pick conflicts')
+  .strict()
+  .help()
+  .parseSync();
+
+// ─── State ──────────────────────────────────────────────────────────────────
+
+function statePath() {
+  return gitPath(STATE_FILE);
 }
 
-// Smart conflict resolution: merge imports from both sides
-// Only auto-resolves conflict blocks that contain EXCLUSIVELY import statements.
-// Mixed blocks (imports + code) are left with conflict markers for manual review.
-function autoResolveImports(file, content) {
-  const lines = content.split('\n');
-  const resolved = [];
-  let inConflict = false;
-  let conflictType = null;
-  let oursLines = [];
-  let theirsLines = [];
-  let conflictStartMarker = '';
-  let conflictEndMarker = '';
-  let hasUnresolved = false;
-
-  function isImportOrEmpty(line) {
-    const trimmed = line.trim();
-    return trimmed === '' || trimmed.startsWith('import ') || trimmed.startsWith('} from ');
-  }
-
-  for (const line of lines) {
-    if (line.startsWith('<<<<<<<')) {
-      inConflict = true;
-      conflictType = 'ours';
-      oursLines = [];
-      theirsLines = [];
-      conflictStartMarker = line;
-    } else if (inConflict && line.startsWith('=======')) {
-      conflictType = 'theirs';
-    } else if (inConflict && line.startsWith('>>>>>>>')) {
-      conflictEndMarker = line;
-      const oursAllImports = oursLines.every(isImportOrEmpty);
-      const theirsAllImports = theirsLines.every(isImportOrEmpty);
-
-      if (oursAllImports && theirsAllImports) {
-        // Safe: both sides are import-only — merge them
-        const oursImports = oursLines.filter(l => l.trim() !== '');
-        const theirsImports = theirsLines.filter(l => l.trim() !== '');
-        resolved.push(...[...new Set([...oursImports, ...theirsImports])].sort());
-      } else {
-        // Unsafe: mixed content — keep conflict markers for manual review
-        resolved.push(conflictStartMarker);
-        resolved.push(...oursLines);
-        resolved.push('=======');
-        resolved.push(...theirsLines);
-        resolved.push(conflictEndMarker);
-        hasUnresolved = true;
-      }
-      inConflict = false;
-    } else if (inConflict) {
-      (conflictType === 'ours' ? oursLines : theirsLines).push(line);
-    } else {
-      resolved.push(line);
-    }
-  }
-
-  // If we're still inside a conflict at EOF, don't write — file is malformed
-  if (inConflict) return false;
-
-  fs.writeFileSync(file, resolved.join('\n'));
-  // Return 'partial' if some blocks were left unresolved, true if fully resolved
-  if (hasUnresolved) return 'partial';
-  return true;
+function loadState() {
+  return fs.existsSync(statePath()) ? JSON.parse(fs.readFileSync(statePath(), 'utf-8')) : undefined;
 }
 
-// Smart conflict resolution: merge SCSS sections from both sides
-// NOTE: In merge context, "ours" = target (new PWA), "theirs" = source (customizations).
-// We keep both sides with clear markers so the developer can review.
-function autoResolveStyles(file, content) {
-  const lines = content.split('\n');
-  const resolved = [];
-  let inConflict = false;
-  let conflictType = null;
-  let oursStyles = [];
-  let theirsStyles = [];
-
-  for (const line of lines) {
-    if (line.startsWith('<<<<<<<')) {
-      inConflict = true; conflictType = 'ours'; oursStyles = []; theirsStyles = [];
-    } else if (inConflict && line.startsWith('=======')) {
-      conflictType = 'theirs';
-    } else if (inConflict && line.startsWith('>>>>>>>')) {
-      // ours = new PWA (target), theirs = customizations (source)
-      resolved.push('  /* === Upstream (new PWA version) styles === */');
-      resolved.push(...oursStyles);
-      if (theirsStyles.length > 0) {
-        resolved.push('');
-        resolved.push('  /* === Custom styles (review: keep, adapt, or remove) === */');
-        resolved.push(...theirsStyles);
-      }
-      inConflict = false;
-    } else if (inConflict) {
-      (conflictType === 'ours' ? oursStyles : theirsStyles).push(line);
-    } else {
-      resolved.push(line);
-    }
-  }
-  if (inConflict) return false;
-  fs.writeFileSync(file, resolved.join('\n'));
-  return true;
+function saveState(state) {
+  fs.writeFileSync(statePath(), JSON.stringify(state, undefined, 2));
 }
 
-// Extract values from a TypeScript `features:` array in environment files
-function extractFeaturesArray(content) {
-  const match = content.match(/features\s*:\s*\[([\s\S]*?)\]/);
-  if (!match) return [];
-  return match[1].match(/'([^']+)'|"([^"]+)"/g)?.map(s => s.replace(/['"]/g, '')) || [];
-}
+// ─── Helpers ────────────────────────────────────────────────────────────────
 
-// Re-inject custom feature toggles into environment file content
-function reinjectFeatureToggles(content, toggles) {
-  const match = content.match(/(features\s*:\s*\[)([\s\S]*?)(\])/);
-  if (!match) return content;
-  const existing = extractFeaturesArray(content);
-  const toAdd = toggles.filter(t => !existing.includes(t));
-  if (toAdd.length === 0) return content;
-  const existingBlock = match[2].trimEnd().replace(/,?\s*$/, '');
-  const newEntries = toAdd.map(t => `'${t}'`).join(', ');
-  const separator = existingBlock.trim() ? ', ' : '';
-  return content.replace(match[0], `${match[1]}${existingBlock}${separator}${newEntries}${match[3]}`);
-}
-
-function findConflictMarkerFiles(files) {
-  const markerPattern = /^(?:<{7}(?: .*)?|={7}|>{7}(?: .*)?|\|{7}(?: .*)?)$/m;
-  return files.filter(file => {
-    try {
-      return markerPattern.test(fs.readFileSync(file, 'utf-8'));
-    } catch {
-      return false;
-    }
-  });
-}
-
-// Parse arguments
-const args = process.argv.slice(2);
-let sourceBranch = 'training_4.0.0';
-let sourceBase = '';
-let targetBranch = 'feature/migration-4.0-to-9.1';
-let targetTag = '';
-let intershopRemote = '';
-let migrationBranch = 'migration/training-to-9.1';
-let autoResolve = false;
-let skipNodejsCheck = false;
-let dryRun = false;
-
-for (let i = 0; i < args.length; i++) {
-  switch (args[i]) {
-    case '--source-branch': sourceBranch = args[++i]; break;
-    case '--source-base': sourceBase = args[++i]; break;
-    case '--target-branch': targetBranch = args[++i]; break;
-    case '--target-tag': targetTag = args[++i]; break;
-    case '--intershop-remote': intershopRemote = args[++i]; break;
-    case '--migration-branch': migrationBranch = args[++i]; break;
-    case '--auto-resolve': autoResolve = true; break;
-    case '--skip-nodejs-check': skipNodejsCheck = true; break;
-    case '--dry-run': dryRun = true; break;
-    case '--help':
-      console.log(`Usage: node scripts/migrate-custom-branch.js [OPTIONS]
-
-Options:
-  --source-branch <branch>    Your OLD custom branch (default: training_4.0.0)
-  --source-base <ref>          Upstream PWA baseline for the source (e.g. tag 5.2.0)
-  --target-branch <branch>    Upstream PWA version reference
-  --migration-branch <branch> Your NEW custom branch name
-  --target-tag <tag>          Use a tag instead of branch for upstream
-  --intershop-remote <name>   Name of Intershop PWA remote (default: auto-detect)
-  --auto-resolve              Automatically resolve simple conflicts
-  --skip-nodejs-check         Skip Node.js version validation
-  --dry-run                   Show what would be done without making changes
-
-Example:
-  node scripts/migrate-custom-branch.js \\
-    --source-branch training_4.0.0 \\
-    --target-tag 10.0.0 \\
-    --migration-branch training_10.0.0`);
-      process.exit(0);
-  }
-}
-
-// Check git repo
-if (!execSilent('git rev-parse --git-dir')) {
-  log.error('Not in a git repository');
+function fail(message, ...hints) {
+  log.error(message);
+  hints.forEach(hint => log.info(hint));
   process.exit(1);
 }
 
-// Auto-detect Intershop remote
+function head() {
+  return git(['rev-parse', 'HEAD']);
+}
+
+function hasChanges() {
+  return git(['status', '--porcelain']) !== '';
+}
+
+function describeCommits(commits) {
+  return commits.length ? gitLines(['log', '--no-walk=unsorted', '--format=%h %s', ...commits]) : [];
+}
+
+function printList(items, max = 30) {
+  items.slice(0, max).forEach(item => console.log(`  ${item}`));
+  if (items.length > max) {
+    console.log(`  ... and ${items.length - max} more`);
+  }
+}
+
 function detectIntershopRemote() {
-  if (intershopRemote) return true;
-  log.info('Auto-detecting Intershop PWA remote...');
-  for (const remote of ['upstream', 'intershop-pwa', 'intershop', 'origin']) {
-    const url = execSilent(`git remote get-url ${remote}`);
-    if (url && url.includes('intershop/intershop-pwa')) {
-      intershopRemote = remote;
-      log.success(`Detected Intershop PWA remote: ${intershopRemote}`);
-      return true;
-    }
+  return gitLines(['remote']).find(remote =>
+    /intershop\/intershop-pwa(\.git)?\/?$/i.test(runGit(['remote', 'get-url', remote]).stdout)
+  );
+}
+
+function showVideoTutorials(from, to) {
+  const fromMajor = parseInt(from, 10);
+  const toMajor = parseInt(to, 10);
+  const tutorials = VIDEO_TUTORIALS.filter(t => t.from >= fromMajor && t.to <= toMajor);
+  if (tutorials.length) {
+    log.info('Video tutorials for this migration:');
+    tutorials.forEach(t => console.log(`  ${t.title}: ${chalk.cyan(t.url)}`));
   }
-  log.warning('Could not auto-detect Intershop PWA remote');
-  console.log('Please specify with --intershop-remote option');
+}
+
+function extractFeatures(content) {
+  const match = content.match(/features\s*:\s*\[([\s\S]*?)\]/);
+  return match ? [...match[1].matchAll(/['"]([^'"]+)['"]/g)].map(m => m[1]) : [];
+}
+
+function fileAt(ref, file) {
+  const result = runGit(['show', `${ref}:${file}`]);
+  return result.ok ? result.stdout : undefined;
+}
+
+// ─── Migration Steps ────────────────────────────────────────────────────────
+
+function printPlan({ sourceBranch, baseline, steps }) {
+  log.section(`Releases to integrate into ${sourceBranch}`);
+  const picked = releases.cherryPickedCommits(sourceBranch, baseline);
+  let previous = baseline;
+  for (const step of steps) {
+    const release = releases.releaseCommits(previous, step);
+    const applied = releases.appliedCommits(sourceBranch, previous, release, picked);
+    const details = [`${release.commits.length} commits`];
+    if (applied.size) details.push(`${applied.size} already present`);
+    if (release.merges.length) details.push(`${release.merges.length} merge commits skipped`);
+    console.log(`  ${previous} → ${step}: ${details.join(', ')}`);
+    previous = step;
+  }
+}
+
+function printConflictHelp(conflicts, step) {
+  const commit = runGit(['log', '-1', '--format=%h %s', 'CHERRY_PICK_HEAD']).stdout;
   console.log();
-  console.log('Available remotes:');
-  console.log(execSilent('git remote -v'));
-  return false;
-}
-
-// Validate target
-function validateTarget() {
-  if (targetTag) {
-    log.info(`Validating tag: ${targetTag}`);
-    for (const prefix of ['', 'tags/', `${intershopRemote}/`]) {
-      if (execSilent(`git rev-parse "${prefix}${targetTag}"`)) {
-        targetBranch = `${prefix}${targetTag}`;
-        log.success(`Found tag: ${targetBranch}`);
-        return true;
-      }
-    }
-    log.error(`Tag '${targetTag}' not found`);
-    console.log();
-    console.log('Available release tags (last 10):');
-    const tags = execSilent('git tag -l');
-    if (tags) {
-      const semverTags = tags.split('\n').filter(t => /^\d+\.\d+\.\d+$/.test(t)).sort();
-      semverTags.slice(-10).forEach(t => console.log(`  ${t}`));
-    }
-    console.log();
-    console.log(`Hint: Fetch tags with: git fetch ${intershopRemote} --tags`);
-    return false;
-  }
-
-  if (!execSilent(`git rev-parse --verify "${targetBranch}"`)) {
-    log.error(`Target branch '${targetBranch}' does not exist`);
-    console.log();
-    console.log('Available branches:');
-    const branches = execSilent('git branch -a');
-    if (branches) branches.split('\n').filter(b => b.includes('remotes/')).slice(0, 10).forEach(b => console.log(b));
-    return false;
-  }
-  return true;
-}
-
-if (!detectIntershopRemote()) {
-  log.error('Please set up Intershop PWA remote or specify with --intershop-remote');
-  process.exit(1);
-}
-
-// Fetch latest
-log.info(`Fetching from ${intershopRemote}...`);
-exec(`git fetch "${intershopRemote}" --tags`, { silent: true });
-
-// Validate branches
-if (!execSilent(`git rev-parse --verify "${sourceBranch}"`)) {
-  log.error(`Source branch '${sourceBranch}' does not exist`);
-  process.exit(1);
-}
-
-if (!validateTarget()) process.exit(1);
-
-const sourcePackageContent = execSilent(`git show "${sourceBranch}:package.json"`);
-let sourceVersion = '';
-if (sourcePackageContent) {
-  try {
-    sourceVersion = JSON.parse(sourcePackageContent).version || '';
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      log.error(`Could not parse ${sourceBranch}:package.json: ${error.message}`);
-      process.exit(1);
-    }
-    throw error;
-  }
-}
-
-const sourceBaseCommit = sourceBase ? execSilent(`git rev-parse --verify "${sourceBase}^{commit}"`) : '';
-if (sourceBase && !sourceBaseCommit) {
-  log.error(`Source baseline '${sourceBase}' is not a valid commit or tag.`);
-  process.exit(1);
-}
-
-if (sourceBaseCommit) {
-  const baselinePackageContent = execSilent(`git show "${sourceBaseCommit}:package.json"`);
-  if (baselinePackageContent && sourceVersion) {
-    try {
-      const baselineVersion = JSON.parse(baselinePackageContent).version;
-      if (baselineVersion && baselineVersion !== sourceVersion) {
-        log.error(`Source baseline '${sourceBase}' declares PWA ${baselineVersion}, but '${sourceBranch}' declares PWA ${sourceVersion}.`);
-        log.info('Choose the upstream tag that matches the source PWA version. No migration branch was created.');
-        process.exit(1);
-      }
-    } catch (error) {
-      if (error instanceof SyntaxError) {
-        log.error(`Could not parse ${sourceBase}:package.json: ${error.message}`);
-        process.exit(1);
-      }
-      throw error;
-    }
-  }
-}
-
-if (!sourceBaseCommit && sourceVersion && /^\d+\.\d+\.\d+$/.test(sourceVersion)) {
-  const sourceTagRef = `refs/tags/${sourceVersion}`;
-  if (execSilent(`git rev-parse --verify "${sourceTagRef}"`) &&
-      !execSilent(`git merge-base --is-ancestor "${sourceTagRef}" "${sourceBranch}" && echo yes`)) {
-    log.error(`Source branch '${sourceBranch}' declares PWA ${sourceVersion}, but tag '${sourceVersion}' is not in its history.`);
-    log.info(`Retry with --source-base ${sourceVersion} after verifying that tag matches the source PWA baseline.`);
-    process.exit(1);
-  }
-}
-
-// Check uncommitted changes
-if (execSilent('git diff-index HEAD --') !== '') {
-  log.error('You have uncommitted changes. Please commit or stash them first.');
-  process.exit(1);
-}
-
-if (execSilent(`git rev-parse --verify "${migrationBranch}"`)) {
-  log.error(`Migration branch '${migrationBranch}' already exists. It was not changed.`);
-  log.info('Choose a new --migration-branch name, or inspect and remove the old branch yourself.');
-  process.exit(1);
-}
-
-const historyMergeBase = execSilent(`git merge-base "${sourceBranch}" "${targetBranch}"`);
-const migrationBase = sourceBaseCommit || historyMergeBase;
-if (!migrationBase) {
-  log.error(`No common ancestor found between '${sourceBranch}' and '${targetBranch}'.`);
-  log.info('Specify --source-base with the upstream PWA commit or tag matching the source tree.');
-  process.exit(1);
-}
-
-if (!execSilent(`git merge-base --is-ancestor "${migrationBase}" "${targetBranch}" && echo yes`)) {
-  log.error(`Migration base '${sourceBase || migrationBase}' is not an ancestor of target '${targetBranch}'.`);
-  log.info('Choose a target version that descends from the source baseline, or establish a separate migration plan.');
-  process.exit(1);
-}
-
-log.info('============================================');
-log.info('Automated PWA Migration');
-log.info('============================================');
-log.info(`Source Branch (Customizations): ${sourceBranch}`);
-log.info(`Source PWA Baseline: ${sourceBase || historyMergeBase}`);
-log.info(`Target Branch (New PWA Version): ${targetBranch}`);
-log.info(`Migration Branch: ${migrationBranch}`);
-log.info(`Auto-resolve conflicts: ${autoResolve}`);
-log.info(`Dry Run: ${dryRun}`);
-log.info('============================================');
-showVideoTutorials(sourceBranch, targetTag || targetBranch);
-console.log();
-
-// Check Node.js version
-if (!skipNodejsCheck) {
-  const checkScript = path.join(__dirname, 'check-nodejs-version.js');
-  if (fs.existsSync(checkScript)) {
-    log.info('Checking Node.js version requirements...');
-    const tvMatch = targetBranch.match(/\d+\.\d+\.\d+/);
-    const tv = tvMatch ? tvMatch[0] : '11.0.0';
-    const result = exec(`node "${checkScript}" "${tv}"`, { silent: true });
-    if (!result.success) {
-      log.error('Node.js version check failed');
-      console.log();
-      log.info(`1. Update: node scripts/check-nodejs-version.js ${tv} --auto-update`);
-      log.info('2. Skip (not recommended): Re-run with --skip-nodejs-check');
-      process.exit(1);
-    }
-    console.log();
-  }
-} else {
-  log.warning('Node.js version check skipped (--skip-nodejs-check)');
-}
-
-if (dryRun) {
-  log.warning('DRY RUN MODE - No changes will be made');
+  log.warning(`Conflict while cherry-picking Intershop PWA ${step} commit ${commit}`);
+  printList(conflicts, 100);
   console.log();
-}
-
-// Step 1: Create migration branch
-log.info('Step 1: Creating migration branch from target branch...');
-if (!dryRun) {
-  const checkoutResult = exec(`git checkout "${targetBranch}"`, { silent: true });
-  if (!checkoutResult.success) {
-    log.error(`Could not check out target '${targetBranch}'.`);
-    console.log(checkoutResult.error || checkoutResult.output);
-    process.exit(1);
-  }
-  const branchResult = exec(`git checkout -b "${migrationBranch}"`, { silent: true });
-  if (!branchResult.success) {
-    log.error(`Could not create migration branch '${migrationBranch}'.`);
-    console.log(branchResult.error || branchResult.output);
-    process.exit(1);
-  }
-  log.success('Migration branch created');
-} else {
-  log.info(`Would create branch: ${migrationBranch} from ${targetBranch}`);
-}
-console.log();
-
-// Step 2: Identify customization files
-log.info('Step 2: Analyzing customization files...');
-let customFilesList = '';
-if (!dryRun) {
-  customFilesList = execSilent(`git diff --name-only "${migrationBase}" "${sourceBranch}"`);
-  if (!customFilesList) {
-    log.warning('No customization files found');
-  } else {
-    const fileCount = customFilesList.split('\n').filter(Boolean).length;
-    log.success(`Found ${fileCount} customized files`);
-    customFilesList.split('\n').filter(Boolean).slice(0, 20).forEach(f => console.log(`  ${f}`));
-    if (fileCount > 20) log.info(`... and ${fileCount - 20} more files`);
-  }
-} else {
-  log.info(`Would analyze customization files between ${sourceBranch} and original version`);
-}
-console.log();
-
-// Step 2b: Detect file renames/moves between versions
-log.info('Step 2b: Detecting file renames/moves between versions...');
-if (!dryRun) {
-  // Detect renames between the target (new PWA) and the merge-base of source
-  const renameBase = migrationBase;
-  if (renameBase) {
-    const renames = execSilent(`git diff --name-status --find-renames --diff-filter=R "${renameBase}" "${targetBranch}"`);
-    const deletes = execSilent(`git diff --name-status --diff-filter=D "${renameBase}" "${targetBranch}"`);
-
-    const renamedFiles = renames ? renames.split('\n').filter(Boolean).map(line => {
-      const parts = line.split('\t');
-      return { similarity: parts[0], from: parts[1], to: parts[2] };
-    }) : [];
-
-    const deletedFiles = deletes ? deletes.split('\n').filter(Boolean).map(line => {
-      const parts = line.split('\t');
-      return { from: parts[1] };
-    }) : [];
-
-    if (renamedFiles.length > 0 || deletedFiles.length > 0) {
-      console.log();
-      if (renamedFiles.length > 0) {
-        log.warning(`Detected ${renamedFiles.length} renamed/moved file(s) between versions:`);
-        renamedFiles.forEach(({ from, to, similarity }) => {
-          console.log(`  ${from}`);
-          console.log(`    → ${to} (${similarity})`);
-        });
-        console.log();
-        log.info('ACTION REQUIRED: If you have customizations in the OLD file paths above,');
-        log.info('you must manually migrate those customizations to the NEW file paths.');
-      }
-
-      if (deletedFiles.length > 0) {
-        console.log();
-        log.warning(`Detected ${deletedFiles.length} deleted file(s) in the new version:`);
-        deletedFiles.slice(0, 20).forEach(({ from }) => console.log(`  ${from}`));
-        if (deletedFiles.length > 20) log.info(`  ... and ${deletedFiles.length - 20} more`);
-        console.log();
-        log.info('ACTION REQUIRED: If you have customizations in deleted files,');
-        log.info('check if the functionality was moved elsewhere or removed entirely.');
-      }
-
-      // Cross-reference with customization files
-      if (customFilesList) {
-        const customFiles = customFilesList.split('\n').filter(Boolean);
-        const affectedRenames = renamedFiles.filter(r => customFiles.includes(r.from));
-        const affectedDeletes = deletedFiles.filter(d => customFiles.includes(d.from));
-
-        if (affectedRenames.length > 0 || affectedDeletes.length > 0) {
-          console.log();
-          log.error('⚠ CRITICAL: Some of YOUR customized files were renamed/deleted in the new version:');
-          affectedRenames.forEach(({ from, to }) => {
-            console.log(`  ${chalk.red(from)} → ${chalk.green(to)}`);
-          });
-          affectedDeletes.forEach(({ from }) => {
-            console.log(`  ${chalk.red(from)} (DELETED)`);
-          });
-          console.log();
-          log.info('Your customizations in these files will NOT be automatically migrated.');
-          log.info('You must manually move your changes to the new file locations.');
-        }
-      }
-    } else {
-      log.success('No file renames/moves detected between versions');
-    }
-  } else {
-    log.warning('Could not determine merge base for rename detection');
-  }
-} else {
-  log.info(`Would detect file renames/moves between ${sourceBranch} and ${targetBranch}`);
-}
-console.log();
-
-// Pre-merge: Extract custom values from hybrid files (environment, docker-compose, i18n)
-// These files need both upstream structure AND custom config preserved.
-const ALWAYS_UPSTREAM_FILES = [
-  'server.ts', 'package.json', 'package-lock.json',
-  'angular.json', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.spec.json',
-  'jest.config.ts', 'eslint.config.mjs',
-];
-const customFeatureToggles = new Map();
-const customEnvironmentValues = new Map();
-
-if (!dryRun) {
-  log.info('Pre-merge: Extracting custom values from hybrid files...');
-  // Extract custom feature toggles from environment files on the source branch
-  const envFiles = execSilent(`git ls-tree -r --name-only "${sourceBranch}" -- "src/environments/"`);
-  if (envFiles) {
-    // Get upstream environment files for comparison
-    for (const envFile of envFiles.split('\n').filter(Boolean)) {
-      const customContent = execSilent(`git show "${sourceBranch}:${envFile}"`);
-      const upstreamContent = execSilent(`git show "${targetBranch}:${envFile}"`);
-      if (!customContent) continue;
-
-      // Extract features array values from custom branch
-      const customFeatures = extractFeaturesArray(customContent);
-      const upstreamFeatures = upstreamContent ? extractFeaturesArray(upstreamContent) : [];
-
-      // Find custom-only toggles (not in upstream)
-      const customOnly = customFeatures.filter(f => !upstreamFeatures.includes(f));
-      if (customOnly.length > 0) {
-        customFeatureToggles.set(envFile, customOnly);
-        log.info(`  ${envFile}: found ${customOnly.length} custom feature toggle(s): ${customOnly.join(', ')}`);
-      }
-    }
-  }
-  if (customFeatureToggles.size === 0) {
-    log.info('  No custom feature toggles found in environment files');
-  }
+  console.log(chalk.yellow('During a cherry-pick, "ours" is the migration branch with your customizations,'));
+  console.log(chalk.yellow('"theirs" is the Intershop PWA commit. Keep both the Intershop change and your customization.'));
   console.log();
+  log.info('After resolving the files:');
+  console.log('  git add <files>');
+  console.log('  git cherry-pick --continue   (repeat for further conflicts)');
+  console.log('  git cherry-pick --skip       (only if the commit is not needed in your project)');
+  log.info('When the cherry-pick is complete, continue the migration:');
+  console.log(`  node "${__filename}" --continue`);
+  log.info(`See "Resolving Conflicts" in ${HOW_TO}`);
 }
 
-// Step 3: Merge source into migration branch
-log.info('Step 3: Merging customizations into migration branch...');
-if (!dryRun) {
-  let mergeSourceRef = sourceBranch;
-  if (sourceBaseCommit) {
-    const sourceTree = execSilent(`git rev-parse "${sourceBranch}^{tree}"`);
-    const bridgeResult = exec(`git commit-tree "${sourceTree}" -p "${sourceBranch}" -p "${sourceBaseCommit}" -m "chore: bridge ${sourceBranch} onto PWA baseline ${sourceBase}"`, { silent: true });
-    if (!bridgeResult.success || !bridgeResult.output) {
-      log.error('Could not create the synthetic source snapshot for the explicit baseline.');
-      console.log(bridgeResult.error || bridgeResult.output);
-      process.exit(1);
+/**
+ * Cherry-pick the commits of a release that are not in the migration branch yet.
+ * Exits with CONFLICT_EXIT_CODE on conflicts that need a manual resolution.
+ */
+function pickRelease(state, previous, step, resumed) {
+  const release = releases.releaseCommits(previous, step);
+  const picked = releases.cherryPickedCommits('HEAD', previous);
+  const applied = releases.appliedCommits('HEAD', previous, release, picked);
+  const missing = release.commits.filter(commit => !applied.has(commit));
+
+  if (resumed) {
+    if (missing.length && head() !== state.stepStart) {
+      log.warning(`${missing.length} commit(s) of ${step} are not in the migration branch.`);
+      log.info('They were skipped, or dropped because the project already contained their changes:');
+      printList(describeCommits(missing));
+      return;
     }
-    mergeSourceRef = bridgeResult.output;
-    log.info(`Using a synthetic source snapshot based on ${sourceBase}; source branch remains unchanged.`);
-  }
-
-  const mergeResult = exec(`git merge --no-commit --no-ff "${mergeSourceRef}" 2>&1`, { silent: true });
-
-  if (mergeResult.success) {
-    log.success('Merge successful without conflicts');
-    exec(`git commit -m "feat: merge customizations from ${sourceBranch}"`, { silent: true });
+    if (missing.length) {
+      log.info(`The cherry-pick of ${step} was aborted, starting it again.`);
+    }
   } else {
-    const conflictFiles = execSilent('git diff --name-only --diff-filter=U');
-    if (conflictFiles) {
-      const files = conflictFiles.split('\n').filter(Boolean);
-      log.warning(`Found ${files.length} files with merge conflicts:`);
-      files.forEach(f => console.log(`  ${f}`));
-      console.log();
-
-      // Explicit ours/theirs guidance — critical for correct conflict resolution
-      console.log(chalk.yellow('╔══════════════════════════════════════════════════════════════════╗'));
-      console.log(chalk.yellow('║  IMPORTANT: Merge direction in this migration                   ║'));
-      console.log(chalk.yellow('║                                                                 ║'));
-      console.log(chalk.yellow(`║  --ours   = upstream ${(targetTag || targetBranch).padEnd(12)} (NEW PWA version)       ║`));
-      console.log(chalk.yellow(`║  --theirs = ${sourceBranch.padEnd(20)} (YOUR custom branch)       ║`));
-      console.log(chalk.yellow('║                                                                 ║'));
-      console.log(chalk.yellow('║  To accept UPSTREAM version:  git checkout --ours -- <file>      ║'));
-      console.log(chalk.yellow('║  To keep YOUR customization:  git checkout --theirs -- <file>    ║'));
-      console.log(chalk.yellow('╚══════════════════════════════════════════════════════════════════╝'));
-      console.log();
-
-      if (autoResolve) {
-        log.info('Step 3b: Attempting smart conflict resolution...');
-        log.info('NOTE: In merge context, "ours" = target (new PWA), "theirs" = source (customizations)');
-        console.log();
-
-        // Collect files per strategy for separate commits
-        const resolvedByImports = [];
-        const resolvedByStyles = [];
-        const resolvedByTests = [];
-        const needsManualReview = [];
-
-        for (const file of files) {
-          log.info(`Processing: ${file}`);
-          const content = fs.readFileSync(file, 'utf-8');
-
-          // Strategy 1: Smart import merging for .ts files (import-only blocks)
-          if (file.endsWith('.ts') && !file.endsWith('.spec.ts') && content.includes('import ')) {
-            const result = autoResolveImports(file, content);
-            if (result === true) {
-              resolvedByImports.push(file);
-              log.success('  ✓ Resolved (merged imports — all blocks were import-only)');
-              continue;
-            } else if (result === 'partial') {
-              needsManualReview.push({ file, reason: 'mixed conflict blocks (some imports resolved, code conflicts remain)' });
-              log.warning('  ⚠ Partially resolved (import-only blocks merged, code conflicts remain — needs manual review)');
-              continue;
-            }
-          }
-
-          // Strategy 2: Smart SCSS merging (keeps both sides with clear markers)
-          if (file.endsWith('.scss') || file.endsWith('.css')) {
-            if (autoResolveStyles(file, content)) {
-              resolvedByStyles.push(file);
-              log.success('  ✓ Resolved (merged styles — both sides kept with markers for review)');
-              continue;
-            }
-          }
-
-          // Strategy 3: Test files — keep customizations (theirs = source)
-          if (file.endsWith('.spec.ts')) {
-            const res = exec(`git checkout --theirs "${file}"`, { silent: true });
-            if (res.success) {
-              resolvedByTests.push(file);
-              log.success('  ✓ Resolved (kept custom tests)');
-              continue;
-            }
-          }
-
-          // Strategy 4: No fallback — leave conflict for manual review
-          needsManualReview.push({ file, reason: 'conflict requires manual review' });
-          log.warning('  ⚠ Needs manual review (no safe auto-resolve strategy available)');
-        }
-
-        // Validation: check resolved files for leftover conflict markers before staging
-        log.info('');
-        log.info('Validating resolved files for leftover conflict markers...');
-        const allResolved = [...resolvedByImports, ...resolvedByStyles, ...resolvedByTests];
-        for (const file of allResolved) {
-          try {
-            const fileContent = fs.readFileSync(file, 'utf-8');
-            if (/^<{7}\s|^>{7}\s/m.test(fileContent)) {
-              // Remove from resolved lists, add to manual review
-              [resolvedByImports, resolvedByStyles, resolvedByTests].forEach(list => {
-                const idx = list.indexOf(file);
-                if (idx !== -1) list.splice(idx, 1);
-              });
-              needsManualReview.push({ file, reason: 'leftover conflict markers detected after auto-resolve' });
-              log.error(`  ✗ ${file} — conflict markers found, needs manual review`);
-            }
-          } catch (e) {
-            // binary file or read error, skip validation
-          }
-        }
-
-        // Stage safe resolutions, but create no commit while any conflict needs review.
-        console.log();
-        log.info('Step 3c: Staging resolved conflicts...');
-        const resolvedFiles = [...resolvedByImports, ...resolvedByStyles, ...resolvedByTests];
-        const stageFailures = resolvedFiles.filter(file => !exec(`git add -- "${file}"`, { silent: true }).success);
-        if (stageFailures.length > 0) {
-          log.error(`Could not stage ${stageFailures.length} automatically resolved file(s):`);
-          stageFailures.forEach(file => console.log(`  ${file}`));
-          process.exit(1);
-        }
-
-        // Summary
-        console.log();
-        const totalResolved = resolvedByImports.length + resolvedByStyles.length + resolvedByTests.length;
-        log.info('Auto-resolution summary:');
-        if (resolvedByImports.length > 0) log.info(`  Import conflicts resolved: ${resolvedByImports.length}`);
-        if (resolvedByStyles.length > 0)  log.info(`  Style conflicts resolved:  ${resolvedByStyles.length}`);
-        if (resolvedByTests.length > 0)   log.info(`  Test files resolved:       ${resolvedByTests.length}`);
-        log.info(`  Total resolved: ${totalResolved}`);
-        log.info(`  Needs manual review: ${needsManualReview.length}`);
-
-        if (needsManualReview.length > 0) {
-          console.log();
-          log.warning(`${needsManualReview.length} file(s) need manual review:`);
-          needsManualReview.forEach(({ file, reason }) => {
-            console.log(`  ${file}`);
-            console.log(`    → ${reason}`);
-          });
-          console.log();
-          log.info('No merge commit was created. After resolving every conflict, verify markers and run:');
-          log.info("  git grep -n -E '^(<<<<<<<|=======|>>>>>>>)'");
-          log.info('  git add <resolved-files>');
-          log.info(`  git commit -m 'feat: merge customizations from ${sourceBranch} (manual)'`);
-          process.exit(1);
-        } else {
-          const remainingConflicts = execSilent('git diff --name-only --diff-filter=U');
-          if (remainingConflicts) {
-            log.error('Git still reports unresolved conflicts; no merge commit was created.');
-            console.log(remainingConflicts);
-            process.exit(1);
-          }
-
-          const stagedFiles = execSilent('git diff --cached --name-only').split('\n').filter(Boolean);
-          const markerFiles = findConflictMarkerFiles(stagedFiles);
-          if (markerFiles.length > 0) {
-            log.error('Conflict markers remain in staged files; no merge commit was created:');
-            markerFiles.forEach(file => console.log(`  ${file}`));
-            process.exit(1);
-          }
-
-          const commitResult = exec(`git commit -m "feat: merge customizations from ${sourceBranch} (auto-resolved)"`, { silent: true });
-          if (!commitResult.success) {
-            log.error('Git could not create the merge commit.');
-            console.log(commitResult.error || commitResult.output);
-            process.exit(1);
-          }
-          log.success('All conflicts were resolved, checked for markers, and committed');
-        }
-      } else {
-        log.warning('Merge has conflicts. Please resolve manually or run with --auto-resolve flag');
-        console.log();
-        log.info('To resolve conflicts:');
-        log.info('  1. Edit the conflicted files');
-        log.info('  2. git add <resolved-files>');
-        log.info(`  3. git commit -m 'feat: merge customizations from ${sourceBranch}'`);
-        console.log();
-        log.info('Or abort the merge:');
-        log.info('  git merge --abort');
-        process.exit(1);
-      }
+    if (release.merges.length) {
+      log.info(`Skipping ${release.merges.length} merge commit(s) that re-integrate earlier release branches.`);
+    }
+    if (applied.size) {
+      log.info(`${applied.size} of ${release.commits.length} commits are already in the project.`);
     }
   }
-} else {
-  log.info(`Would merge ${sourceBranch} into ${migrationBranch}`);
+  if (!missing.length) {
+    log.success(`All commits of ${step} are integrated.`);
+    return;
+  }
+
+  log.info(`Cherry-picking ${missing.length} commits of ${step}...`);
+  let result = runGit(['cherry-pick', '-x', '--empty=drop', '--stdin'], {
+    input: `${missing.join('\n')}\n`,
+    env: NO_EDITOR,
+  });
+  while (!result.ok) {
+    const conflicts = unmergedFiles();
+    const lockFiles = conflicts.filter(file => path.basename(file) === 'package-lock.json');
+    for (const file of lockFiles) {
+      // the how-to resolves the lock file to the Intershop version and regenerates it with npm install
+      git(['checkout', '--theirs', '--', file]);
+      git(['add', '--', file]);
+      log.info(`Resolved ${file} to the Intershop PWA version; npm install regenerates it later.`);
+    }
+
+    if (conflicts.length > lockFiles.length) {
+      saveState(state);
+      printConflictHelp(
+        conflicts.filter(file => !lockFiles.includes(file)),
+        step
+      );
+      process.exit(CONFLICT_EXIT_CODE);
+    }
+    if (!conflicts.length && !isCherryPickInProgress()) {
+      saveState(state);
+      fail(`git cherry-pick failed:\n${result.stderr || result.stdout}`, `Fix the problem, then run: node "${__filename}" --continue`);
+    }
+
+    // a commit whose resolution leaves no change cannot be committed and is skipped
+    const nothingStaged = gitSucceeds(['diff', '--cached', '--quiet']);
+    result = runGit(['cherry-pick', nothingStaged ? '--skip' : '--continue'], { env: NO_EDITOR });
+  }
+  log.success(`Integrated the commits of ${step}.`);
 }
-console.log();
 
-// Post-merge: Re-inject custom feature toggles into environment files
-if (!dryRun && customFeatureToggles.size > 0) {
-  log.info('Post-merge: Re-injecting custom feature toggles into environment files...');
-  let togglesRestored = 0;
-  for (const [envFile, toggles] of customFeatureToggles) {
-    if (!fs.existsSync(envFile)) continue;
-    const content = fs.readFileSync(envFile, 'utf-8');
-    const updated = reinjectFeatureToggles(content, toggles);
-    if (updated !== content) {
-      fs.writeFileSync(envFile, updated, 'utf-8');
-      togglesRestored += toggles.length;
-      log.success(`  ${envFile}: restored ${toggles.join(', ')}`);
-    } else {
-      // Check if toggles are already present
-      const existing = extractFeaturesArray(content);
-      const missing = toggles.filter(t => !existing.includes(t));
-      if (missing.length > 0) {
-        log.warning(`  ${envFile}: could not auto-restore ${missing.join(', ')} — please add manually`);
-      }
+function install(state, label) {
+  if (state.skipInstall) {
+    return;
+  }
+  log.info('Installing dependencies (npm install)...');
+  if (!runNpm(['install', '--no-audit', '--no-fund']).ok) {
+    state.warnings.push(`npm install failed after integrating ${label}.`);
+    log.warning('npm install failed. Check the output above.');
+    return;
+  }
+  if (!gitSucceeds(['diff', '--quiet', '--', 'package-lock.json'])) {
+    git(['add', '--', 'package-lock.json']);
+    git(['commit', '--no-verify', '-m', `chore: update package-lock.json for Intershop PWA ${label}`]);
+  }
+}
+
+function prepareSchematics(state) {
+  if (!state.schematicsDir) {
+    state.schematicsDir = pwaMigrations.prepareSchematics({ projectDir, ref: state.schematicsRef });
+    saveState(state);
+  }
+  return state.schematicsDir;
+}
+
+function runReleaseMigrations(state, previous, step) {
+  if (state.skipMigrations) {
+    return;
+  }
+  const pwaDir = prepareSchematics(state);
+  const migrations = pwaMigrations.migrationsInRange(pwaMigrations.listMigrations(pwaDir), previous, step);
+  if (!migrations.length) {
+    log.info(`No migration schematics for ${step}.`);
+    return;
+  }
+
+  // migration schematics format their changes with the project's linter
+  install(state, step);
+  log.info(`Running the migration schematics of ${step}:`);
+  migrations.forEach(({ name, description }) => console.log(`  ${name}: ${description}`));
+  if (!pwaMigrations.runMigrations({ pwaDir, projectDir, names: migrations.map(({ name }) => name) })) {
+    state.warnings.push(`Migration schematics of ${step} reported errors, check their changes.`);
+    log.warning('Some migration schematics reported errors. Their changes are committed for review.');
+  }
+  if (hasChanges()) {
+    git(['add', '--all']);
+    git([
+      'commit',
+      '--no-verify',
+      '-m',
+      `chore: run Intershop PWA ${step} migration schematics`,
+      '-m',
+      migrations.map(({ name }) => `- ${name}`).join('\n'),
+    ]);
+    log.success(`Committed the changes of the ${step} migration schematics.`);
+  }
+}
+
+// ─── Verification ───────────────────────────────────────────────────────────
+
+function checkDeviations({ sourceBranch, baseline, target }) {
+  const ignored = file => path.basename(file) === 'package-lock.json';
+  const before = new Set(gitLines(['diff', '--name-only', baseline, sourceBranch]).filter(f => !ignored(f)));
+  const after = new Set(gitLines(['diff', '--name-only', target, 'HEAD']).filter(f => !ignored(f)));
+  const onlyAfter = [...after].filter(file => !before.has(file));
+  const onlyBefore = [...before].filter(file => !after.has(file));
+
+  log.section('Deviations from the Intershop PWA');
+  log.info(`${before.size} files were customized before the migration, ${after.size} files deviate from ${target} now.`);
+  if (onlyAfter.length) {
+    log.warning(`Files that now deviate from ${target} without a previous customization (unintended changes?):`);
+    printList(onlyAfter);
+    log.info(`Restore unintended ones with: git checkout ${target} -- <file>`);
+  }
+  if (onlyBefore.length) {
+    log.warning(`Customized files that now match ${target} (customization lost or obsolete?):`);
+    printList(onlyBefore);
+  }
+  if (!onlyAfter.length && !onlyBefore.length) {
+    log.success('The migration branch deviates from the release in the same files as the project before.');
+  }
+}
+
+function checkFeatureToggles({ sourceBranch, baseline }) {
+  const files = gitLines(['ls-tree', '-r', '--name-only', sourceBranch, '--', 'src/environments/']);
+  const lost = [];
+  for (const file of files) {
+    const custom = extractFeatures(fileAt(sourceBranch, file) || '');
+    const standard = extractFeatures(fileAt(baseline, file) || '');
+    const current = fs.existsSync(file) ? extractFeatures(fs.readFileSync(file, 'utf-8')) : [];
+    const missing = custom.filter(feature => !standard.includes(feature) && !current.includes(feature));
+    if (missing.length) {
+      lost.push(`${file}: ${missing.join(', ')}`);
     }
   }
-  if (togglesRestored > 0) {
-    exec('git add src/environments/', { silent: true });
-    exec(`git commit -m "fix: restore custom feature toggles in environment files\n\nRestored: ${[...customFeatureToggles.entries()].map(([f, t]) => `${f}: ${t.join(', ')}`).join('; ')}"`, { silent: true });
-    log.success(`Restored ${togglesRestored} custom feature toggle(s)`);
+  if (lost.length) {
+    log.section('Feature toggles');
+    log.warning('Project-specific feature toggles are missing after the migration:');
+    printList(lost);
   }
+}
+
+function checkThemeOverrides(state) {
+  const script = [projectDir, state.schematicsDir]
+    .filter(Boolean)
+    .map(dir => path.join(dir, 'scripts', 'check-theme-overrides.mjs'))
+    .find(file => fs.existsSync(file));
+  if (!script) {
+    return;
+  }
+  log.section('Theme overrides');
+  const { spawnSync } = require('child_process');
+  spawnSync(process.execPath, [script, state.baseline, state.target], { cwd: projectDir, stdio: 'inherit' });
+}
+
+function finish(state) {
+  log.step('final', 'Finishing the migration');
+  install(state, state.target);
+  checkDeviations(state);
+  checkFeatureToggles(state);
+  checkThemeOverrides(state);
+  fs.rmSync(statePath(), { force: true });
+
   console.log();
-}
-
-// Post-merge: Auto-resolve "always-upstream" conflict files
-if (!dryRun) {
-  const stillConflicted = execSilent('git diff --name-only --diff-filter=U');
-  if (stillConflicted) {
-    const conflictFiles = stillConflicted.split('\n').filter(Boolean);
-    const autoUpstream = conflictFiles.filter(f => ALWAYS_UPSTREAM_FILES.includes(path.basename(f)));
-    if (autoUpstream.length > 0) {
-      log.info(`Auto-resolving ${autoUpstream.length} infrastructure file(s) to upstream version:`);
-      for (const f of autoUpstream) {
-        exec(`git checkout --ours -- "${f}"`, { silent: true });
-        exec(`git add "${f}"`, { silent: true });
-        log.success(`  ${f} → upstream (${targetTag || targetBranch})`);
-      }
-      exec(`git commit -m "fix: resolve infrastructure files to upstream version\n\nFiles: ${autoUpstream.join(', ')}"`, { silent: true });
-      console.log();
-    }
+  log.success(`Migrated ${state.sourceBranch} from ${state.baseline} to ${state.target} in branch ${state.migrationBranch}.`);
+  if (state.warnings.length) {
+    log.warning('Check these problems:');
+    printList(state.warnings, 100);
   }
-}
-
-// Post-merge verification: Ensure non-custom files match upstream exactly
-if (!dryRun) {
-  log.info('Post-merge verification: Checking non-custom files against upstream...');
-  const upstreamRef = targetTag || targetBranch;
-  const customFiles = customFilesList ? new Set(customFilesList.split('\n').filter(Boolean)) : new Set();
-
-  // Get all tracked files
-  const allFiles = execSilent('git ls-files');
-  if (allFiles) {
-    const filesToCheck = allFiles.split('\n').filter(f => {
-      if (!f) return false;
-      if (customFiles.has(f)) return false;
-      // Only check source files, not generated/config
-      if (!f.match(/\.(ts|html|scss|css)$/)) return false;
-      // Skip custom directories
-      if (f.includes('/extensions/') && customFiles.size > 0) return false;
-      return true;
-    });
-
-    let restored = 0;
-    const restoredFiles = [];
-    for (const file of filesToCheck) {
-      const upstreamContent = execSilent(`git show "${upstreamRef}:${file}"`);
-      if (upstreamContent === null) continue;
-      try {
-        const currentContent = fs.readFileSync(file, 'utf-8');
-        if (currentContent !== upstreamContent) {
-          fs.writeFileSync(file, upstreamContent, 'utf-8');
-          restored++;
-          restoredFiles.push(file);
-        }
-      } catch { /* file might not exist locally */ }
-    }
-
-    if (restored > 0) {
-      log.warning(`Restored ${restored} non-custom file(s) to upstream version (git auto-merge picked wrong hunks):`);
-      restoredFiles.slice(0, 10).forEach(f => console.log(`  ${f}`));
-      if (restoredFiles.length > 10) console.log(`  ... and ${restoredFiles.length - 10} more`);
-      exec('git add -A', { silent: true });
-      exec(`git commit -m "fix: restore ${restored} non-custom files to upstream version\n\nPost-merge verification detected files where git auto-merge picked wrong hunks."`, { silent: true });
-    } else {
-      log.success('All non-custom files match upstream — no corrections needed');
-    }
-  }
-  console.log();
-}
-
-// Step 4: Run automated migration scripts
-log.info('Step 4: Running automated migration scripts...');
-if (!dryRun) {
-  if (!fs.existsSync('node_modules')) {
-    log.info('Installing dependencies...');
-    exec('npm ci --prefer-offline --no-audit');
-  }
-
-  log.info('Running ESLint auto-fix...');
-  exec('npm run lint -- --fix 2>&1', { silent: true });
-
-  log.info('Running Prettier...');
-  exec('npm run format 2>&1', { silent: true });
-
-  if (execSilent('git diff-index HEAD --')) {
-    exec('git add -A');
-    exec('git commit -m "chore: apply automated code formatting and linting fixes"', { silent: true });
-    log.success('Auto-fixes committed');
-  } else {
-    log.info('No auto-fixes needed');
-  }
-} else {
-  log.info('Would run: npm run lint -- --fix');
-  log.info('Would run: npm run format');
-}
-console.log();
-
-// Step 5: Build
-log.info('Step 5: Testing build...');
-if (!dryRun) {
-  const buildResult = exec('npm run build 2>&1', { silent: true });
-  if (buildResult.success) {
-    log.success('Build successful!');
-  } else {
-    log.error('Build failed. Please check the errors and fix them manually.');
-    console.log(buildResult.output);
-    process.exit(1);
-  }
-} else {
-  log.info('Would run: npm run build');
-}
-console.log();
-
-// Step 6: Tests
-log.info('Step 6: Running tests...');
-if (!dryRun) {
-  const testResult = exec('npm test -- --ci --maxWorkers=2 2>&1', { silent: true });
-  if (testResult.success) {
-    log.success('All tests passed!');
-  } else {
-    log.warning('Some tests failed. You may need to update them manually.');
-  }
-} else {
-  log.info('Would run: npm test -- --ci');
-}
-console.log();
-
-// Step 7: Pattern detection — show required action items
-log.info('Step 7: Checking for required action items...');
-const detectScript = path.join(__dirname, 'detect-pattern-changes.js');
-if (fs.existsSync(detectScript)) {
-  const svMatch = sourceBranch.match(/\d+\.\d+\.\d+/);
-  const tvMatch2 = targetBranch.match(/\d+\.\d+\.\d+/);
-  const sv = svMatch ? svMatch[0] : '4.0.0';
-  const tv2 = tvMatch2 ? tvMatch2[0] : '12.0.0';
-  if (!dryRun) {
-    const detectResult = exec(`node "${detectScript}" ${sv} ${tv2}`, { silent: true });
-    if (detectResult.output) {
-      console.log(detectResult.output);
-    }
-  } else {
-    log.info(`Would run: node scripts/detect-pattern-changes.js ${sv} ${tv2}`);
-  }
-} else {
-  log.warning('detect-pattern-changes.js not found, skipping action items check');
-}
-console.log();
-
-// Step 8: Generate report
-log.info('Step 8: Generating migration report...');
-const reportDate = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-const reportFile = `MIGRATION_REPORT_${reportDate}.md`;
-
-if (!dryRun) {
-  const changedFiles = execSilent(`git diff --name-only "${targetBranch}" "${migrationBranch}"`) || 'Could not determine changed files';
-  const report = `# Migration Report
-
-**Date:** ${new Date().toISOString().slice(0, 19).replace('T', ' ')}
-**Source Branch:** ${sourceBranch}
-**Target Branch:** ${targetBranch}
-**Migration Branch:** ${migrationBranch}
-
-## Summary
-
-This report documents the automated migration of customizations from the source branch to the target branch.
-
-## Files Changed
-
-\`\`\`
-${changedFiles}
-\`\`\`
-
-## Conflicts Resolved
-
-${autoResolve ? 'Conflicts were automatically resolved' : 'No automatic conflict resolution was performed'}
-
-## Next Steps
-
-### 1. Review Changes
-\`\`\`bash
-git diff ${targetBranch}..${migrationBranch}
-\`\`\`
-
-### 2. Manual Adjustments
-- [ ] Control flow syntax (@if, @for instead of *ngIf, *ngFor)
-- [ ] Functional guards (replace class-based guards)
-- [ ] Standalone components migration
-- [ ] FormlyFieldConfig updates (templateOptions -> props)
-- [ ] Icon references (Font Awesome -> Bootstrap Icons)
-- [ ] Environment configuration changes
-
-### 3. Final Verification
-\`\`\`bash
-npm run test
-npm run build
-npm run lint
-\`\`\`
-`;
-  fs.writeFileSync(reportFile, report);
-  log.success(`Migration report saved to: ${reportFile}`);
-} else {
-  log.info(`Would generate migration report: ${reportFile}`);
-}
-console.log();
-
-// Final summary
-log.info('============================================');
-if (dryRun) {
-  log.info('Dry Run Complete - No migration branch or merge was created.');
-} else {
-  log.success('Migration Process Complete!');
-}
-log.info('============================================');
-console.log();
-const currentBranch = execSilent('git branch --show-current');
-log.info(`Current branch: ${currentBranch}`);
-if (dryRun) {
-  log.info(`Planned migration branch: ${migrationBranch} (not created)`);
-  log.info('Review the plan, then rerun without --dry-run to start the migration.');
-} else {
-  log.info(`Migration report: ${reportFile}`);
   console.log();
   log.info('Next steps:');
-  log.info(`  1. Review changes: git diff ${targetBranch}`);
-  log.info(`  2. Review migration report: cat ${reportFile}`);
-  log.info('  3. Run tests: npm test');
-  log.info('  4. Push only after review, and only to your project remote (never Intershop upstream).');
+  console.log(`  1. Review the migration commits: git log --oneline ${state.sourceBranch}..${state.migrationBranch}`);
+  console.log(`  2. Apply the manual steps of the migration notes for each release: ${MIGRATION_NOTES}`);
+  console.log('  3. Format, lint, compile, build and test the project: npm run check');
+  console.log('  4. Compare the storefront with the previous version: npm run regression:compare');
 }
-console.log();
+
+function runSteps(state, resumed = false) {
+  while (state.index < state.steps.length) {
+    const step = state.steps[state.index];
+    const previous = state.index ? state.steps[state.index - 1] : state.baseline;
+    if (state.phase === 'pick') {
+      log.step(`${state.index + 1}/${state.steps.length}`, `Integrating Intershop PWA ${step}`);
+      if (!resumed) {
+        state.stepStart = head();
+        saveState(state);
+      }
+      pickRelease(state, previous, step, resumed);
+      state.phase = 'migrate';
+      saveState(state);
+    }
+    runReleaseMigrations(state, previous, step);
+    state.index++;
+    state.phase = 'pick';
+    saveState(state);
+    resumed = false;
+  }
+  finish(state);
+}
+
+// ─── Entry Points ───────────────────────────────────────────────────────────
+
+function start() {
+  const remote = argv.intershopRemote || detectIntershopRemote();
+  if (remote) {
+    log.info(`Fetching the release tags from ${remote}...`);
+    if (!runGit(['fetch', '--tags', remote]).ok) {
+      log.warning(`Could not fetch from ${remote}, using the local tags.`);
+    }
+  } else {
+    log.warning('No Intershop PWA remote found, using the local tags.');
+    log.info('Add one with: git remote add intershop https://github.com/intershop/intershop-pwa.git');
+  }
+
+  const tags = releases.listReleaseTags();
+  if (!tags.length) {
+    fail('No Intershop PWA release tags found.', 'Fetch them with: git fetch <intershop-remote> --tags');
+  }
+  const sourceBranch = argv.sourceBranch || git(['branch', '--show-current']);
+  if (!sourceBranch || !resolveCommit(sourceBranch)) {
+    fail(`Source branch '${sourceBranch}' does not exist.`);
+  }
+  const target = argv.targetTag || tags[tags.length - 1];
+  if (!tags.includes(target)) {
+    fail(`'${target}' is not an Intershop PWA release tag.`, `Newest releases: ${tags.slice(-5).join(', ')}`);
+  }
+
+  let baseline = argv.sourceBase;
+  if (baseline) {
+    if (!tags.includes(baseline)) {
+      fail(`'${baseline}' is not an Intershop PWA release tag.`);
+    }
+    log.info(`Baseline (given): ${baseline}`);
+  } else {
+    const detected = releases.detectBaseline({ branch: sourceBranch, tags, until: target });
+    if (!detected) {
+      fail(
+        `No Intershop PWA release is in the history of ${sourceBranch}.`,
+        'Specify the release the project is based on with --source-base <tag>.'
+      );
+    }
+    baseline = detected.baseline;
+    log.info(`Newest release in the history of ${sourceBranch}: ${detected.historyBase}`);
+    if (detected.integrated.length) {
+      log.info(`Releases integrated by cherry-pick afterwards: ${detected.integrated.join(', ')}`);
+    }
+    log.info(`Baseline (detected): ${chalk.bold(baseline)}`);
+    if (detected.partial) {
+      const { tag, applied, total } = detected.partial;
+      log.warning(`${applied} of ${total} commits of ${tag} are already in the project; the migration skips them.`);
+    }
+  }
+  const declared = releases.packageVersion(sourceBranch);
+  if (declared && declared !== baseline) {
+    log.warning(`package.json of ${sourceBranch} declares version ${declared}, the baseline is ${baseline}.`);
+    log.info('Use --source-base if the baseline is wrong.');
+  }
+
+  if (compareVersions(baseline, target) >= 0) {
+    log.success(`${sourceBranch} is already based on ${baseline}, nothing to migrate to ${target}.`);
+    return;
+  }
+  const steps = releases.releaseSteps(tags, baseline, target);
+  if (!steps.length) {
+    fail(`${target} does not succeed ${baseline} in the Intershop PWA history.`);
+  }
+
+  const state = {
+    sourceBranch,
+    migrationBranch: argv.migrationBranch || `migration/${target}`,
+    baseline,
+    target,
+    steps,
+    schematicsRef: argv.schematicsRef || tags[tags.length - 1],
+    skipMigrations: argv.skipMigrations,
+    skipInstall: argv.skipInstall,
+    index: 0,
+    phase: 'pick',
+    warnings: [],
+  };
+
+  printPlan(state);
+  showVideoTutorials(baseline, target);
+  if (argv.dryRun) {
+    console.log();
+    log.info(`Dry run: branch ${state.migrationBranch} would be created from ${sourceBranch}. Nothing was changed.`);
+    return;
+  }
+
+  if (hasChanges()) {
+    fail('The working tree contains changes. Commit or stash them first.');
+  }
+  if (resolveCommit(`refs/heads/${state.migrationBranch}`)) {
+    fail(`Branch '${state.migrationBranch}' already exists.`, 'Choose another name with --migration-branch.');
+  }
+  git(['switch', '--quiet', '--create', state.migrationBranch, sourceBranch]);
+  log.success(`Created branch ${state.migrationBranch} from ${sourceBranch}.`);
+  saveState(state);
+  runSteps(state);
+}
+
+function resume() {
+  const state = loadState();
+  if (!state) {
+    fail('No migration to continue.');
+  }
+  if (isCherryPickInProgress()) {
+    fail(
+      'The cherry-pick is not finished yet.',
+      'Resolve the conflicts, then run: git cherry-pick --continue (or --skip).'
+    );
+  }
+  if (git(['branch', '--show-current']) !== state.migrationBranch) {
+    fail(`Switch to the migration branch first: git switch ${state.migrationBranch}`);
+  }
+  if (hasChanges()) {
+    fail('The working tree contains changes. Commit or stash them first.');
+  }
+  runSteps(state, true);
+}
+
+function main() {
+  process.chdir(projectDir);
+  if (!gitSucceeds(['rev-parse', '--git-dir'])) {
+    fail(`${projectDir} is not a Git repository.`);
+  }
+  const { major, minor } = gitVersion();
+  if (major < 2 || (major === 2 && minor < 45)) {
+    fail('Git 2.45 or newer is required (git cherry-pick --empty=drop).');
+  }
+
+  if (argv.continue) {
+    resume();
+  } else if (loadState()) {
+    fail(
+      `A migration is in progress (${loadState().migrationBranch}).`,
+      'Continue it with --continue, or delete the migration branch and ' + statePath() + ' to start over.'
+    );
+  } else {
+    start();
+  }
+}
+
+main();

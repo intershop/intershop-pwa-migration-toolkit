@@ -3,8 +3,8 @@
 /**
  * Migration Report Generator
  *
- * Generates a comprehensive migration report documenting versions, changes,
- * pattern detection findings, build/test/lint status, and recommendations.
+ * Generates a migration report documenting versions, changes,
+ * build/test/lint status, regression findings, and recommendations.
  *
  * Usage:
  *   node scripts/generate-migration-report.js [migration-branch-name]
@@ -114,17 +114,6 @@ if (baseBranch) {
   diffStat = statLines.slice(0, 20).join('\n') || 'Unable to determine file changes';
 }
 
-// Pattern detection
-let patternSection = `**Status:** No pattern detection report found.\n\nRun: \`node scripts/detect-pattern-changes.js [source] [target]\``;
-if (fs.existsSync('pattern-detection-report.json')) {
-  try {
-    const report = JSON.parse(fs.readFileSync('pattern-detection-report.json', 'utf-8'));
-    const totalPatterns = report.results?.length || 0;
-    const totalOccurrences = (report.results || []).reduce((sum, r) => sum + (r.matchCount || 0), 0);
-    patternSection = `**Patterns Detected:** ${totalPatterns}\n**Total Occurrences:** ${totalOccurrences}`;
-  } catch {}
-}
-
 // i18n merge
 let i18nSection = 'Localization files were handled using standard git merge strategies.';
 if (fs.existsSync('i18n-merge-report.json')) {
@@ -201,12 +190,6 @@ ${extensionsList}
 ${themesList}
 
 - **Total Components:** ${customComponents}
-
----
-
-## Pattern Detection Results
-
-${patternSection}
 
 ---
 

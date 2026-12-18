@@ -1,7 +1,6 @@
 # PWA Migration Regression Testing Guide
 
-> **For AI agents:** the binding rules are in `.github/instructions/migration-regression-testing.instructions.md`,
-> the guided workflow in `.github/skills/pwa-regression-testing.SKILL.md`.
+> **For AI agents:** the rules and the guided workflow are in the [pwa-regression-testing skill](../../.github/skills/pwa-regression-testing/SKILL.md).
 
 This guide describes how to make sure that a **customized PWA** (customer or partner project) behaves
 exactly as before after a migration to a new Intershop PWA version.

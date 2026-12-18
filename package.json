@@ -9,6 +9,7 @@
   "scripts": {
     "setup": "node setup.js",
     "migrate": "node scripts/migrate-custom-branch.js",
+    "pwa-migrations": "node scripts/run-pwa-migrations.js",
     "analyze": "node scripts/analyze-customizations.js",
     "report": "node scripts/generate-migration-report.js",
     "validate:theme": "node scripts/validate-theme-completeness.js",

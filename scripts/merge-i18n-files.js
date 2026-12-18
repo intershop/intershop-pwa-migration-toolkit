@@ -6,17 +6,25 @@
  * Keys changed on one side only are merged automatically. Keys that both sides changed differently
  * keep the project value and are listed for review. Files without such keys are marked as resolved.
  *
- * Usage: node scripts/merge-i18n-files.js [--project-dir <path>] [<file>...]
+ * Usage: node scripts/merge-i18n-files.js [<file>...] [--project-dir <path>]
  *        (default: all conflicted translation files)
  */
 
+const yargs = require('yargs/yargs');
+const { hideBin } = require('yargs/helpers');
 const { projectDir } = require('./_project-dir');
 const { log } = require('./_utils');
 const { git, unmergedFiles } = require('./_git');
 const { TRANSLATION_FILE, mergeConflictedTranslationFile } = require('./_translations');
 
-const args = process.argv.slice(2);
-const files = args.filter((arg, index) => !arg.startsWith('--') && args[index - 1] !== '--project-dir');
+const argv = yargs(hideBin(process.argv))
+  .usage('Usage: $0 [<file>...] [options]\n\nMerges conflicted translation files key by key (default: all of them).')
+  .option('project-dir', { type: 'string', describe: 'Path to the PWA project (default: PWA_PROJECT_DIR or cwd)' })
+  .strictOptions()
+  .help()
+  .parse();
+
+const files = argv._.map(String);
 const targets = files.length ? files : unmergedFiles(projectDir).filter(file => TRANSLATION_FILE.test(file));
 
 if (!targets.length) {

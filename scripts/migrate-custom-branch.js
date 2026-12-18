@@ -34,6 +34,7 @@ const {
 const releases = require('./_releases');
 const pwaMigrations = require('./_pwa-migrations');
 const { TRANSLATION_FILE, mergeConflictedTranslationFile } = require('./_translations');
+const themes = require('./_themes');
 
 const HOW_TO = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations-how-to.md';
 const MIGRATION_NOTES = 'https://github.com/intershop/intershop-pwa/blob/develop/docs/guides/migrations.md';
@@ -360,12 +361,28 @@ function checkThemeOverrides(state) {
   spawnSync(process.execPath, [script, state.baseline, state.target], { cwd: projectDir, stdio: 'inherit' });
 }
 
+function checkThemeVariables() {
+  const incomplete = themes
+    .customThemes(projectDir)
+    .map(theme => ({ theme, ...themes.compareTheme(projectDir, theme) }))
+    .filter(({ missingUses, missingVariables }) => missingUses.length || missingVariables.length);
+  if (incomplete.length) {
+    log.section('Theme variables');
+    log.warning('Custom themes miss variables of the standard theme they were copied from:');
+    printList(incomplete.map(({ theme, reference, missingVariables, missingUses }) =>
+      `${theme} (${reference}): ${[...missingUses, ...missingVariables].join(', ')}`
+    ));
+    log.info(`Add them with: node "${path.join(__dirname, 'sync-custom-theme-variables.js')}"`);
+  }
+}
+
 function finish(state) {
   log.step('final', 'Finishing the migration');
   install(state, state.target);
   checkDeviations(state);
   checkFeatureToggles(state);
   checkThemeOverrides(state);
+  checkThemeVariables();
   fs.rmSync(statePath(), { force: true });
 
   console.log();

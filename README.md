@@ -15,7 +15,7 @@ What changed in a release and which manual steps it needs is documented in the P
 
 ## Requirements
 
-- Node.js 22 or newer
+- Node.js 24 or newer
 - Git 2.45 or newer
 - The project is a Git repository whose history contains an Intershop PWA release, ideally with a remote to `https://github.com/intershop/intershop-pwa.git`.
 

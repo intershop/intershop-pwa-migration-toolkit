@@ -1,10 +1,20 @@
 {
-  "name": "pwa-migration-toolkit",
-  "version": "2.1.0",
-  "description": "Cross-platform toolkit for migrating Intershop PWA customizations between versions",
+  "name": "intershop-pwa-migration-toolkit",
+  "version": "1.0.0",
+  "description": "Migrates customized Intershop PWA projects to newer Intershop PWA releases",
+  "license": "MIT",
+  "author": "Intershop Communications AG",
+  "homepage": "https://github.com/intershop/intershop-pwa-migration-toolkit#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/intershop/intershop-pwa-migration-toolkit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/intershop/intershop-pwa-migration-toolkit/issues"
+  },
   "private": true,
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24"
   },
   "scripts": {
     "setup": "node setup.js",

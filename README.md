@@ -21,10 +21,10 @@ What changed in a release and which manual steps it needs is documented in the P
 
 ## Setup
 
-Clone the toolkit next to the project and install it:
+Clone the latest [release](https://github.com/intershop/intershop-pwa-migration-toolkit/releases) next to the project and install it:
 
 ```
-git clone https://github.com/intershop/intershop-pwa-migration-toolkit.git
+git clone --branch <release> https://github.com/intershop/intershop-pwa-migration-toolkit.git
 cd intershop-pwa-migration-toolkit
 npm install
 node setup.js ../custom-pwa
@@ -34,6 +34,9 @@ node setup.js ../custom-pwa
 Its terminals point the scripts to the project via `PWA_PROJECT_DIR`; elsewhere, pass `--project-dir ../custom-pwa` or run the scripts in the project directory.
 
 For regression testing, install the browser once: `npx playwright install chromium`.
+
+To update the toolkit, check out a newer release and install it again: `git fetch --tags`, `git checkout <release>`, `npm install`.
+The [CHANGELOG](CHANGELOG.md) lists the changes of each release.
 
 ## Migrating with an Agent
 
@@ -83,3 +86,13 @@ Then work through the checks in the output, apply the manual steps of the migrat
 
 `npm test` runs the tests against a generated repository that mimics the PWA release structure.
 CI runs them on Linux, Windows and macOS.
+
+## Releasing
+
+Releases follow [Semantic Versioning](https://semver.org), independent of the Intershop PWA versions, and are tagged without a `v` prefix, like the Intershop PWA.
+
+1. Set the version without creating a tag: `npm version <version> --no-git-tag-version`.
+2. Add a `## [<version>](https://github.com/intershop/intershop-pwa-migration-toolkit/releases/tag/<version>) (<YYYY-MM-DD>)` section with the release date to the [CHANGELOG](CHANGELOG.md), summarizing the changes since the last release (`git log <last-release>..HEAD --oneline`).
+3. Commit both on `main` and push the tag: `git tag <version>`, `git push origin <version>`.
+
+The [release workflow](.github/workflows/release.yml) runs the tests, checks that the tag matches the `package.json` version, and creates the GitHub release with the CHANGELOG section as release notes.

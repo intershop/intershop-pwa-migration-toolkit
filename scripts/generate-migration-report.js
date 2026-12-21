@@ -54,6 +54,7 @@ const angularVersion = getPackageVersion('@angular/core');
 const pwaVersion = getPackageVersion('version');
 const nodeVersion = process.version;
 const npmVersion = runNpm(['--version'], { inherit: false }).stdout || 'N/A';
+const toolkitVersion = require('../package.json').version;
 
 function npmRun(args) {
   const result = runNpm(args, { inherit: false });
@@ -181,6 +182,7 @@ const reportContent = `# PWA Migration Report
 - **PWA Version:** ${pwaVersion}
 - **Node Version:** ${nodeVersion}
 - **npm Version:** ${npmVersion}
+- **Migration Toolkit Version:** ${toolkitVersion}
 
 ### Timeline
 - **Report Generated:** ${reportDate}

@@ -3,120 +3,80 @@
 /**
  * Analyze Customizations: Overview of custom vs. standard files
  *
- * Provides a clear overview of the customization landscape BEFORE migration:
+ * Provides an overview of the customization landscape BEFORE migration:
  *   - Custom files (project-specific, not in standard PWA)
  *   - Customized standard files (standard files modified by the project)
  *   - Unchanged standard files (untouched, will auto-update)
  *   - Updated upstream files (changed in the new PWA version)
  *   - Conflict-prone files (both customized AND updated upstream)
  *
- * Works with any git hosting (Azure DevOps, GitHub, GitLab, Bitbucket).
- * The standard PWA is always the Intershop GitHub remote.
+ * The project changes are compared against the release the project is based on (baseline),
+ * detected like in migrate-custom-branch.js, also for releases integrated by cherry-picking.
  *
- * Usage:
- *   node scripts/analyze-customizations.js [OPTIONS]
- *
- * Options:
- *   --source-branch <branch>    Your custom branch (default: current branch)
- *   --target-tag <tag>          Target PWA version tag (e.g., 10.0.0)
- *   --target-branch <branch>   Target PWA version branch
- *   --intershop-remote <name>  Name of Intershop PWA remote (default: auto-detect)
- *   --themes <list>            Comma-separated theme names for override detection
- *   --json                     Output as JSON
- *   --project-dir <dir>        Path to PWA project (default: cwd)
- *   --help                     Show this help message
+ * Usage: node scripts/analyze-customizations.js --help
  */
 
-const fs = require('fs');
-const path = require('path');
-const { log, exec, execSilent, chalk } = require('./_utils');
+const yargs = require('yargs/yargs');
+const { hideBin } = require('yargs/helpers');
+const { projectDir } = require('./_project-dir');
+const { log, chalk } = require('./_utils');
+const { git, gitLines, resolveCommit } = require('./_git');
+const releases = require('./_releases');
 
-// Parse arguments
-const args = process.argv.slice(2);
-let sourceBranch = '';
-let targetBranch = '';
-let targetTag = '';
-let intershopRemote = '';
-let themes = [];
-let outputJson = false;
+const argv = yargs(hideBin(process.argv))
+  .usage('Usage: $0 [options]')
+  .option('source-branch', { type: 'string', describe: 'Your custom branch (default: current branch)' })
+  .option('target-tag', { type: 'string', describe: 'Target Intershop PWA release (default: newest release)' })
+  .option('source-base', { type: 'string', describe: 'Release the project is based on (default: detected)' })
+  .option('intershop-remote', { type: 'string', describe: 'Intershop PWA remote (default: detected)' })
+  .option('themes', { type: 'string', describe: 'Comma-separated theme names for override detection, e.g. b2c,brand' })
+  .option('json', { type: 'boolean', default: false, describe: 'Output as JSON' })
+  .option('project-dir', { type: 'string', describe: 'Path to the PWA project (default: cwd)' })
+  .example('$0 --target-tag 13.0.0', 'Analyze before migrating to 13.0.0')
+  .example('$0 --target-tag 13.0.0 --themes b2c,brand', 'Also list theme override files')
+  .strict()
+  .help()
+  .parse();
 
-for (let i = 0; i < args.length; i++) {
-  switch (args[i]) {
-    case '--source-branch': sourceBranch = args[++i]; break;
-    case '--target-branch': targetBranch = args[++i]; break;
-    case '--target-tag': targetTag = args[++i]; break;
-    case '--intershop-remote': intershopRemote = args[++i]; break;
-    case '--themes': themes = args[++i].split(',').map(t => t.trim()); break;
-    case '--project-dir': i++; break; // handled by _project-dir.js
-    case '--json': outputJson = true; break;
-    case '--help':
-      console.log(`Usage: node scripts/analyze-customizations.js [OPTIONS]
+const cwd = projectDir;
+const outputJson = argv.json;
+const themes = argv.themes ? argv.themes.split(',').map(t => t.trim()).filter(Boolean) : [];
 
-Options:
-  --source-branch <branch>    Your custom branch (default: current branch)
-  --target-tag <tag>          Target PWA version tag (e.g., 10.0.0)
-  --target-branch <branch>    Target PWA version branch
-  --intershop-remote <name>   Name of Intershop PWA remote (default: auto-detect)
-  --themes <list>             Comma-separated override theme names (e.g., multi,performance,modern)
-  --json                      Output as JSON
-  --project-dir <dir>         Path to PWA project (default: cwd)
-
-Examples:
-  # Analyze before migrating from 9.0.0 to 10.0.0
-  node scripts/analyze-customizations.js --target-tag 10.0.0
-
-  # With explicit source branch
-  node scripts/analyze-customizations.js --source-branch develop --target-tag 10.0.0
-
-  # With override theme detection
-  node scripts/analyze-customizations.js --target-tag 10.0.0 --themes multi,performance,modern`);
-      process.exit(0);
-  }
+function fail(message) {
+  log.error(message);
+  process.exit(1);
 }
 
 // ─── Setup ──────────────────────────────────────────────────────────────────
 
-// Detect current branch if not specified
-if (!sourceBranch) {
-  sourceBranch = execSilent('git rev-parse --abbrev-ref HEAD');
-  if (!sourceBranch) {
-    log.error('Could not detect current branch. Use --source-branch.');
-    process.exit(1);
-  }
+const tags = releases.fetchReleaseTags({
+  remote: argv.intershopRemote,
+  warn: message => !outputJson && log.warning(message),
+  cwd,
+});
+if (!tags.length) {
+  fail('No Intershop PWA release tags found. Fetch them with: git fetch <intershop-remote> --tags');
 }
 
-// Auto-detect Intershop remote
-if (!intershopRemote) {
-  for (const remote of ['upstream', 'intershop-pwa', 'intershop', 'origin']) {
-    const url = execSilent(`git remote get-url ${remote}`);
-    if (url && url.includes('intershop/intershop-pwa')) {
-      intershopRemote = remote;
-      break;
-    }
-  }
-  if (!intershopRemote) {
-    log.error('Could not auto-detect Intershop PWA remote.');
-    log.info('Add it with: git remote add intershop https://github.com/intershop/intershop-pwa.git');
-    log.info('Or specify with: --intershop-remote <name>');
-    process.exit(1);
-  }
+const sourceBranch = argv.sourceBranch || git(['branch', '--show-current'], { cwd });
+if (!sourceBranch || !resolveCommit(sourceBranch, cwd)) {
+  fail(`Source branch '${sourceBranch}' does not exist. Use --source-branch.`);
+}
+const targetBranch = argv.targetTag || tags[tags.length - 1];
+if (!tags.includes(targetBranch)) {
+  fail(`'${targetBranch}' is not an Intershop PWA release tag.`);
 }
 
-// Resolve target
-if (targetTag) {
-  for (const prefix of ['', 'tags/', `${intershopRemote}/`]) {
-    if (execSilent(`git rev-parse "${prefix}${targetTag}"`)) {
-      targetBranch = `${prefix}${targetTag}`;
-      break;
-    }
+let baseline = argv.sourceBase;
+if (baseline && !tags.includes(baseline)) {
+  fail(`'${baseline}' is not an Intershop PWA release tag.`);
+}
+if (!baseline) {
+  const detected = releases.detectBaseline({ branch: sourceBranch, tags, until: targetBranch, cwd });
+  if (!detected) {
+    fail(`No Intershop PWA release is in the history of ${sourceBranch}. Specify it with --source-base <tag>.`);
   }
-  if (!targetBranch) {
-    log.error(`Tag '${targetTag}' not found. Try: git fetch ${intershopRemote} --tags`);
-    process.exit(1);
-  }
-} else if (!targetBranch) {
-  log.error('Please specify --target-tag or --target-branch');
-  process.exit(1);
+  baseline = detected.baseline;
 }
 
 // ─── Analysis ───────────────────────────────────────────────────────────────
@@ -124,49 +84,30 @@ if (targetTag) {
 if (!outputJson) {
   log.header('Customization Analysis');
   log.info(`Source (your project):  ${sourceBranch}`);
-  log.info(`Target (new PWA):      ${targetBranch}`);
-  log.info(`Intershop remote:      ${intershopRemote}`);
-  if (themes.length > 0) log.info(`Override themes:       ${themes.join(', ')}`);
+  log.info(`Baseline release:       ${baseline}`);
+  log.info(`Target release:         ${targetBranch}`);
+  if (themes.length > 0) log.info(`Override themes:        ${themes.join(', ')}`);
   console.log();
 }
 
-// Find the common ancestor (where project forked from standard PWA)
-const mergeBase = execSilent(`git merge-base "${sourceBranch}" "${targetBranch}"`);
-if (!mergeBase) {
-  log.error('Could not find merge base between source and target.');
-  log.info('Ensure both branches share a common history (Intershop PWA base).');
-  process.exit(1);
+function changedFiles(from, to) {
+  return gitLines(['diff', '--name-status', '--no-renames', from, to], { cwd }).map(line => {
+    const [status, file] = line.split('\t');
+    return { status: status[0], file };
+  });
 }
 
-const mergeBaseShort = mergeBase.substring(0, 8);
-if (!outputJson) {
-  log.info(`Common ancestor:       ${mergeBaseShort}`);
-  console.log();
-}
+// 1. Files changed by the PROJECT (baseline vs source) = customizations
+const projectChanges = changedFiles(baseline, sourceBranch);
 
-// 1. Files changed by the PROJECT (source vs merge-base) = customizations
-const projectChangesRaw = execSilent(`git diff --name-status "${mergeBase}" "${sourceBranch}"`);
-const projectChanges = projectChangesRaw ? projectChangesRaw.split('\n').filter(Boolean).map(line => {
-  const [status, ...fileParts] = line.split('\t');
-  return { status: status[0], file: fileParts[fileParts.length - 1] };
-}) : [];
+// 2. Files changed UPSTREAM (baseline vs target) = what the new version brings
+const upstreamChanges = changedFiles(baseline, targetBranch);
 
-// 2. Files changed UPSTREAM (merge-base vs target) = what the new version brings
-const upstreamChangesRaw = execSilent(`git diff --name-status "${mergeBase}" "${targetBranch}"`);
-const upstreamChanges = upstreamChangesRaw ? upstreamChangesRaw.split('\n').filter(Boolean).map(line => {
-  const [status, ...fileParts] = line.split('\t');
-  return { status: status[0], file: fileParts[fileParts.length - 1] };
-}) : [];
-
-// Build lookup sets
 const projectFileMap = new Map(projectChanges.map(c => [c.file, c.status]));
 const upstreamFileMap = new Map(upstreamChanges.map(c => [c.file, c.status]));
 
-// 3. Files that exist in source but not in standard (project added them)
-const allSourceFiles = execSilent(`git ls-tree -r --name-only "${sourceBranch}"`);
-const allTargetFiles = execSilent(`git ls-tree -r --name-only "${targetBranch}"`);
-const targetFileSet = new Set(allTargetFiles ? allTargetFiles.split('\n').filter(Boolean) : []);
-
+const allSourceFiles = gitLines(['ls-tree', '-r', '--name-only', sourceBranch], { cwd });
+const targetFileSet = new Set(gitLines(['ls-tree', '-r', '--name-only', targetBranch], { cwd }));
 // ─── Categorize ─────────────────────────────────────────────────────────────
 
 // Filter for relevant source files (src/, projects/)
@@ -176,7 +117,7 @@ const isOverrideFile = f => themes.length > 0 && themes.some(t => f.includes(`.$
 const categories = {
   // Custom-only: files added by project, not in standard PWA
   customOnly: [],
-  // Override files: .multi/.performance/.modern theme overrides
+  // Override files: <file>.<theme>.<ext> theme overrides
   overrideFiles: [],
   // Customized standard: standard files modified by the project
   customizedStandard: [],
@@ -194,15 +135,15 @@ const categories = {
 for (const { file, status } of projectChanges) {
   if (!relevantFilter(file)) continue;
 
-  if (status === 'A' || !targetFileSet.has(file)) {
-    // File added by project or doesn't exist in standard
+  if (status === 'A' && !targetFileSet.has(file)) {
+    // File added by project, not part of the standard
     if (isOverrideFile(file)) {
       categories.overrideFiles.push(file);
     } else {
       categories.customOnly.push(file);
     }
-  } else if (status === 'M' || status === 'D') {
-    // Standard file modified/deleted by project
+  } else {
+    // Standard file modified/deleted by project, or added by both
     if (upstreamFileMap.has(file)) {
       categories.conflictProne.push({
         file,
@@ -228,14 +169,8 @@ for (const { file, status } of upstreamChanges) {
 }
 
 // Count unchanged (rough estimate)
-if (allSourceFiles && allTargetFiles) {
-  const sourceFiles = allSourceFiles.split('\n').filter(f => f && relevantFilter(f));
-  const touchedFiles = new Set([
-    ...projectChanges.map(c => c.file),
-    ...upstreamChanges.map(c => c.file),
-  ]);
-  categories.unchanged = sourceFiles.filter(f => !touchedFiles.has(f)).length;
-}
+const touchedFiles = new Set([...projectFileMap.keys(), ...upstreamFileMap.keys()]);
+categories.unchanged = allSourceFiles.filter(f => relevantFilter(f) && !touchedFiles.has(f)).length;
 
 // ─── Output ─────────────────────────────────────────────────────────────────
 
@@ -243,7 +178,7 @@ if (outputJson) {
   console.log(JSON.stringify({
     source: sourceBranch,
     target: targetBranch,
-    mergeBase: mergeBaseShort,
+    baseline,
     themes,
     categories: {
       customOnly: categories.customOnly,

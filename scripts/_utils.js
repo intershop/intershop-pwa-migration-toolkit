@@ -1,14 +1,13 @@
 /**
  * Shared utilities for PWA Migration Toolkit
  *
- * Provides cross-platform helpers for logging, git operations,
- * command execution, version comparison, and file operations.
+ * Provides cross-platform helpers for logging, version comparison, file operations and prompts.
+ * Git and npm are run through ./_git.js.
  *
  * Usage:
- *   const { log, exec, compareVersions, findFiles } = require('./_utils');
+ *   const { log, compareVersions, findFiles } = require('./_utils');
  */
 
-const { execFileSync, execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const chalk = require('chalk');
@@ -30,63 +29,6 @@ const log = {
   section: msg => console.log(`\n${chalk.yellow(`▶ ${msg}`)}`),
   dim: msg => console.log(chalk.dim(msg)),
 };
-
-// ─── Command Execution ─────────────────────────────────────────────────────
-
-/**
- * Execute a shell command and return result.
- * @param {string} command - Command to run
- * @param {object} [options] - Options
- * @param {boolean} [options.silent=false] - Suppress stdout/stderr
- * @param {string} [options.cwd] - Working directory
- * @returns {{ success: boolean, output: string, error?: string }}
- */
-function exec(command, options = {}) {
-  const { silent = false, cwd } = options;
-  try {
-    const output = execSync(command, {
-      encoding: 'utf-8',
-      stdio: silent ? 'pipe' : 'inherit',
-      cwd,
-    });
-    return { success: true, output: (output || '').trim() };
-  } catch (error) {
-    return {
-      success: false,
-      error: error.message,
-      output: (error.stdout || '').toString().trim(),
-    };
-  }
-}
-
-/**
- * Execute a shell command silently and return trimmed output.
- * @param {string} command
- * @param {string} [cwd]
- * @returns {string}
- */
-function execSilent(command, cwd) {
-  try {
-    return execSync(command, { encoding: 'utf-8', stdio: 'pipe', cwd }).trim();
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Execute an executable with arguments, without invoking a shell.
- * @param {string} file
- * @param {string[]} [args]
- * @param {string} [cwd]
- * @returns {string}
- */
-function execFileSilent(file, args = [], cwd) {
-  try {
-    return execFileSync(file, args, { encoding: 'utf-8', stdio: 'pipe', cwd }).trim();
-  } catch {
-    return '';
-  }
-}
 
 // ─── Version Comparison ─────────────────────────────────────────────────────
 
@@ -321,9 +263,6 @@ function findPropertyArray(content, propName, startFrom = 0) {
 
 module.exports = {
   log,
-  exec,
-  execSilent,
-  execFileSilent,
   parseVersion,
   compareVersions,
   findFiles,

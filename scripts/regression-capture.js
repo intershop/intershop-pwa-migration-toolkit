@@ -41,8 +41,10 @@
 
 const { spawnSync } = require('child_process');
 const fs = require('fs');
+const { createRequire } = require('module');
 const path = require('path');
-const { log, askInput, execSilent, chalk } = require('./_utils');
+const { log, askInput, chalk } = require('./_utils');
+const { runGit } = require('./_git');
 const { projectDir } = require('./_project-dir');
 const {
   MOBILE_USER_AGENT,
@@ -147,9 +149,9 @@ const runLog = {
   fingerprint,
   icmHost: null,
   git: {
-    branch: execSilent(`git -C "${projectDir}" rev-parse --abbrev-ref HEAD`),
-    head: execSilent(`git -C "${projectDir}" rev-parse --short HEAD`),
-    dirty: execSilent(`git -C "${projectDir}" status --porcelain`) !== '',
+    branch: runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: projectDir }).stdout,
+    head: runGit(['rev-parse', '--short', 'HEAD'], { cwd: projectDir }).stdout,
+    dirty: runGit(['status', '--porcelain'], { cwd: projectDir }).stdout !== '',
   },
   pwaVersion: readProjectVersion(),
   path: baselinePath,
@@ -177,10 +179,16 @@ function runJest() {
   log.section('Jest');
   log.info('Running all Jest tests of the project (this can take several minutes)…');
   const outputFile = path.join(runDir, 'jest-results.json');
-  const result = spawnSync('npx', ['jest', '--ci', '--silent', '--json', `--outputFile=${outputFile}`], {
+  let jestBin;
+  try {
+    jestBin = createRequire(path.join(projectDir, 'package.json')).resolve('jest/bin/jest');
+  } catch {
+    log.warning('Jest is not installed in the project, skipping the unit tests. Run npm install first.');
+    return { skipped: true };
+  }
+  const result = spawnSync(process.execPath, [jestBin, '--ci', '--silent', '--json', `--outputFile=${outputFile}`], {
     cwd: projectDir,
     encoding: 'utf-8',
-    shell: process.platform === 'win32',
     maxBuffer: 512 * 1024 * 1024,
   });
   fs.writeFileSync(path.join(runDir, 'jest-output.log'), `${result.stdout || ''}${result.stderr || ''}`);

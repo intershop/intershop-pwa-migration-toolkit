@@ -1,6 +1,6 @@
 # PWA Migration Regression Testing Guide
 
-> **For AI agents:** the rules and the guided workflow are in the [pwa-regression-testing skill](../../.github/skills/pwa-regression-testing/SKILL.md).
+> **For AI agents:** the rules and the guided workflow are in the [pwa-regression-testing skill](../../.claude/skills/pwa-regression-testing/SKILL.md).
 
 This guide describes how to make sure that a **customized PWA** (customer or partner project) behaves
 exactly as before after a migration to a new Intershop PWA version.
@@ -95,7 +95,7 @@ project), before the first migration step.
 
 ### 0.1 Select what to test: `regression:init`
 
-`regression:init` asks the following questions (multiple choice). The Copilot skill asks the same
+`regression:init` asks the following questions (multiple choice). The agent skill asks the same
 questions in chat.
 
 | # | Question | Options | Asked when |
@@ -235,7 +235,7 @@ Submit the order now? (y/N)
 - **No:** the checkout ends on the review page; the run log records "not submitted".
 - The confirmation page is only compared if it exists in both runs. If it is missing in one run, the
   report shows a note, not a difference.
-- The Copilot skill asks the same question in chat, with the same warning. It never submits an order
+- The agent skill asks the same question in chat, with the same warning. It never submits an order
   without explicit confirmation.
 - **On production systems this question is never asked** – see [Production Systems](#-production-systems).
 

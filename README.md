@@ -37,8 +37,14 @@ For regression testing, install the browser once: `npx playwright install chromi
 
 ## Migrating with an Agent
 
-Open the workspace and ask the agent to migrate the project, e.g. "Migrate the project to PWA 13.0.0".
-[AGENTS.md](AGENTS.md) and the skills in [.github/skills](.github/skills) guide GitHub Copilot and other agents through planning, conflict resolution, review and regression testing.
+After `node setup.js <project>`, start the agent in the toolkit directory and ask it to migrate the project, e.g. "Migrate the project to PWA 13.0.0":
+
+- **Claude Code:** run `claude` in the toolkit directory. Setup writes `.claude/settings.local.json`, which gives the session access to the project and sets `PWA_PROJECT_DIR`.
+- **VS Code (GitHub Copilot):** open `pwa-migration.code-workspace`.
+- **GitHub Copilot CLI:** run `copilot --add-dir <project>` in the toolkit directory.
+
+[AGENTS.md](AGENTS.md) (imported by [CLAUDE.md](CLAUDE.md)) and the skills in [.claude/skills](.claude/skills) guide the agents through planning, conflict resolution, review and regression testing.
+Claude Code and GitHub Copilot both read skills from `.claude/skills`; GitHub Copilot code review reads AGENTS.md for pull requests to the toolkit.
 
 ## Migrating by Hand
 

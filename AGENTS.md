@@ -7,14 +7,15 @@ What changed in a release and which manual steps it needs is documented in the P
 ## Project and Toolkit
 
 - The **project** is the customized PWA; the toolkit runs from its own directory next to it.
-- Every script finds the project through `--project-dir`, then the `PWA_PROJECT_DIR` variable (set by the workspace that `node setup.js <project>` generates), then the current directory.
+- Every script finds the project through `--project-dir`, then the `PWA_PROJECT_DIR` variable, then the current directory.
+  `node setup.js <project>` sets the variable for the terminals of the VS Code workspace it generates and for Claude Code sessions started in the toolkit.
 - `node scripts/<script>.js --help` lists the options of a script; `package.json` maps them to `npm run` names.
 - Run Git and npm commands of the project in the project directory.
 
 ## Skills
 
-- Migrating a project, resolving migration conflicts, or reviewing a migration result: [pwa-migration](.github/skills/pwa-migration/SKILL.md).
-- Regression testing before and after a migration: [pwa-regression-testing](.github/skills/pwa-regression-testing/SKILL.md).
+- Migrating a project, resolving migration conflicts, or reviewing a migration result: [pwa-migration](.claude/skills/pwa-migration/SKILL.md).
+- Regression testing before and after a migration: [pwa-regression-testing](.claude/skills/pwa-regression-testing/SKILL.md).
 
 ## Rules
 

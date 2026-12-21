@@ -4,7 +4,7 @@
  * PWA Migration Toolkit - One-Time Setup
  *
  * Run this once to generate your VS Code workspace file.
- * After that, just open the workspace and ask Copilot to help you migrate.
+ * After that, open the workspace or start Claude Code in the toolkit directory and ask the agent to migrate.
  *
  * Usage:
  *   node setup.js ../custom-pwa
@@ -20,6 +20,7 @@ const chalk = require('chalk');
 
 const SCRIPT_DIR = __dirname;
 const WORKSPACE_FILE = path.join(SCRIPT_DIR, 'pwa-migration.code-workspace');
+const CLAUDE_SETTINGS_FILE = path.join(SCRIPT_DIR, '.claude', 'settings.local.json');
 
 function ask(question) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -83,19 +84,42 @@ async function main() {
   };
 
   fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(workspace, null, 2) + '\n');
+  writeClaudeSettings(pwaPath);
 
   console.log();
   console.log(chalk.green.bold('✅ Setup complete!'));
   console.log();
   console.log(`Workspace file created: ${chalk.blue('pwa-migration.code-workspace')}`);
+  console.log(`Claude Code settings:   ${chalk.blue('.claude/settings.local.json')}`);
   console.log(`Custom PWA path:        ${chalk.blue(pwaPath)}`);
   console.log();
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   console.log();
   console.log('Next steps:');
-  console.log(`  1. Open in VS Code: ${chalk.cyan('code pwa-migration.code-workspace')}`);
-  console.log('  2. Ask Copilot to help with your migration!');
+  console.log(`  VS Code:     ${chalk.cyan('code pwa-migration.code-workspace')}, then ask the agent to migrate the project`);
+  console.log(`  Claude Code: run ${chalk.cyan('claude')} in this directory, then ask it to migrate the project`);
   console.log();
+}
+
+/** Gives Claude Code sessions started in the toolkit access to the project, keeping other local settings */
+function writeClaudeSettings(pwaPath) {
+  let settings = {};
+  if (fs.existsSync(CLAUDE_SETTINGS_FILE)) {
+    try {
+      settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_FILE, 'utf-8'));
+    } catch {
+      console.log(chalk.yellow(`Skipped ${CLAUDE_SETTINGS_FILE}: it is no valid JSON.`));
+      return;
+    }
+  }
+  settings.env = { ...settings.env, PWA_PROJECT_DIR: pwaPath };
+  settings.permissions = settings.permissions || {};
+  const directories = settings.permissions.additionalDirectories || [];
+  if (!directories.includes(pwaPath)) {
+    settings.permissions.additionalDirectories = [...directories, pwaPath];
+  }
+  fs.mkdirSync(path.dirname(CLAUDE_SETTINGS_FILE), { recursive: true });
+  fs.writeFileSync(CLAUDE_SETTINGS_FILE, JSON.stringify(settings, null, 2) + '\n');
 }
 
 main();
